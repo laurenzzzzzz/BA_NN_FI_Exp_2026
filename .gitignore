@@ -1,0 +1,36 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# --- Virtuelle Umgebung ---
+.venv/
+venv/
+env/
+
+# --- Datensätze (werden automatisch heruntergeladen) ---
+data/
+
+# --- Modell-Checkpoints (groß, reproduzierbar per Seed) ---
+*.pt
+*.pth
+*.ckpt
+
+# --- Tests / Tools ---
+.pytest_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# --- Editor / IDE ---
+.vscode/
+.idea/
+
+# --- macOS ---
+.DS_Store
+._*
+
+# --- Office-Lockdateien ---
+~$*

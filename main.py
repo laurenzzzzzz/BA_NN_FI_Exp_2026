@@ -9,6 +9,19 @@ import torch.nn.functional as F
 
 from pytorchfi.core import fault_injection
 
+from dataclasses import dataclass
+
+@dataclass
+class WeightFault:
+    epoch: int       # in welcher Epoche
+    iteration: int   # nach welcher Iteration (batch_idx)
+    fc_layer: int       # PyTorch-Layer-Nummer (0 = fc1, 1 = fc2, 2 = fc3)
+    k: int           # welches Neuron dieser Schicht (Zeile der Gewichtsmatrix)
+    dim1: int        # welcher Eingang bzw Sender aus der Schicht(Spalte der Gewichtsmatrix)
+    bit_pos: int     # welches Bit kippt (31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse)
+    
+    #Gewichtsmatrix hat Form [Neuronen, Eingänge] also [k, dim1]
+
 class LeNet300100(nn.Module):
     # Aktivierungsfunktionen log_Softmax und Relu
     def __init__(self):
@@ -46,12 +59,23 @@ def flip_bit(x, bit):
     bits ^= 1 << bit # Bit kippen mittels XOR; ändert auch y, da bits und y denselben Speicher teilen
     return y
 
-def weight_bitflip(weight, idx):
-    #Anbindung für declare_weight_fi: PyTorchFI übergibt (Gewichtstensor, Position)
-    return flip_bit(weight[idx], BIT_POS).item()
 
+def inject_weight_fault(model, pfi, fault):
+    layers = [m for m in model.modules() if isinstance(m, nn.Linear)]  # gleiche Reihenfolge wie PyTorchFI
+    w = layers[fault.fc_layer].weight
+    before = w[fault.k, fault.dim1].item()
 
-def train_one_epoch(model, train_loader, optimizer, epoch):
+    corrupt = pfi.declare_weight_fi(
+        layer_num=[fault.fc_layer], k=[fault.k], dim1=[fault.dim1], dim2=[None], dim3=[None],
+        function=lambda weight, idx: flip_bit(weight[idx], fault.bit_pos).item(), # Lamba ist wie def Funktion Eingabe: (weigt, idx) -> Rückgabe: flip_bit(weight[idx], fault.bit_pos).item()
+    )
+    model.load_state_dict(corrupt.state_dict())
+
+    print(f"Injektion: fc Layer {fault.fc_layer}, Gewicht [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: "
+          f"{before:.6f} -> {w[fault.k, fault.dim1].item():.6e}")
+    
+
+def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
     model.train() # Trainingsmodus aktivieren 
     for batch_idx, (images, labels) in enumerate(train_loader):
@@ -62,13 +86,8 @@ def train_one_epoch(model, train_loader, optimizer, epoch):
         optimizer.step()                    # Gewichte anpassen
 
         #FI
-        if INJECT and epoch == INJECT_EPOCH and batch_idx == INJECT_ITER:
-            corrupt = pfi.declare_weight_fi(layer_num=[0], k=[0], dim1=[5],
-                                            dim2=[None], dim3=[None], function=weight_bitflip)
-            # layer 0 = fc1, k=0 Neuron 0, dim1=5 Pixel 5 (Neuron 5) von Eingangsschicht, Also Gewicht zwischen Neuron 5 von Eingangsschicht und Neuron 0 von HL1, value neuer Wert
-            model.load_state_dict(corrupt.state_dict())   # Fehler ins Trainingsmodell übernehmen
-            print(f"Injektion: fc1.weight[0,5] = {model.fc1.weight[0,5].item()}")
-
+        if fault is not None and epoch == fault.epoch and batch_idx == fault.iteration:
+            inject_weight_fault(model, pfi, fault)
 
         if batch_idx % 100 == 0: #Ausgabe alle 100 Batches
             print(f"Epoche {epoch} | Iteration {batch_idx} | Loss {loss.item():.4f}")
@@ -142,15 +161,13 @@ optimizer = torch.optim.SGD(lenet300100.parameters(),
 
 
 
-INJECT = True # False = Golden Run
-INJECT_EPOCH = 1
-INJECT_ITER = 500
+fault = None # Golden Run
+#fault = WeightFault(epoch=1, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31)
+#Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
 
+ANZAHL_EPOCHS = 3
 
-BIT_POS = 31   # welches Bit kippt: 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
-
-
-for epoch in range (1, 2):
-    train_one_epoch(lenet300100, train_loader, optimizer, epoch)
+for epoch in range (1, ANZAHL_EPOCHS + 1):
+    train_one_epoch(lenet300100, train_loader, optimizer, epoch, pfi, fault)
     test_one_epoch(lenet300100, test_loader)
 

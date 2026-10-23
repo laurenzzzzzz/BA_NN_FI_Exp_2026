@@ -14,6 +14,35 @@ import csv, os
 
 from dataclasses import dataclass
 
+class LeNet300100(nn.Module):
+    # Aktivierungsfunktionen log_Softmax und Relu
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(784, 300) # Jede Linear Schicht hat Gewichte und Biases, die trainiert werden.
+        # fc1: Fully Connected Layer 1
+        # 28x28 = 784 Pixel je Bild = Eingabeschicht 784 Neuronen, 1 Neuron je Pixel 
+        # * 300 Neuronen (Hidden Layer 1)= 235200 Gewichte; 
+        # jedes Neuron im Hidden Layer 1 hat jeweils 784 Gewichte (1 pro Pixel) + 1 Bias (Wie schnell feuert Neuron) = 785 Parameter je Neuron
+        self.fc2 = nn.Linear(300, 100)
+        # fc2: Fully Connected Layer 2
+        # 300 Neuronen (Hidden Layer 1) * 100 Neuronen (Hidden Layer 2) = 30000 Gewichte; 
+        # jedes Neuron im Hidden Layer 2 hat jeweils 300 Gewichte (1 pro Neuron im Hidden Layer 1) + 1 Bias = 301 Parameter je Neuron
+        self.fc3 = nn.Linear(100, 10) 
+        # Ausgabeschicht mit 10 Neuronen für die 10 MNIST Klassen (Ziffern 0-9)
+
+    def forward(self, x):
+        x = torch.flatten(x, 1) # vorher: [64, 1, 28, 28] 64 Bilder, 1 Kanal, 28 Zeilen, 28 Spalten, nachher: [64, 784] 64 Bilder, je eine lange Reihe aus 784 Zahlen
+        x = self.fc1(x) # Neuronen im Hidden Layer 1 berechnen ihre Werte, Input: 784 Zahlen, Output: 300 Zahlen
+        x = F.relu(x) # Aktivierungsfunktion ReLU (Rectified Linear Unit) auf die 300 Zahlen anwenden, negative Werte werden zu 0
+        x = self.fc2(x)
+        x = F.relu(x)
+        x = self.fc3(x)
+        output = F.log_softmax(x, dim=1) # Aktivierungsfunktion Softmax auf die 10 Zahlen anwenden, dim=1 bedeutet, dass die Softmax-Funktion auf die Spalten angewendet wird (also auf die 10 Zahlen je Bild)
+        # Bei softmax Normalisiert output zwischen 0 u. 1 also auf wahrscheinlichkeiten , sodass die Summe der Ausgabeschicht 1 ist, log_softmax das dann logarithmiert
+        # bei log_softmax Werte <= 0, je näher an 0, desto wahrscheinlicher;
+        return output
+
+
 @dataclass
 class WeightFault:
     epoch: int       # in welcher Epoche
@@ -47,33 +76,6 @@ def fault_name(fault):
 
 
 
-class LeNet300100(nn.Module):
-    # Aktivierungsfunktionen log_Softmax und Relu
-    def __init__(self):
-        super().__init__()
-        self.fc1 = nn.Linear(784, 300) # Jede Linear Schicht hat Gewichte und Biases, die trainiert werden.
-        # fc1: Fully Connected Layer 1
-        # 28x28 = 784 Pixel je Bild = Eingabeschicht 784 Neuronen, 1 Neuron je Pixel 
-        # * 300 Neuronen (Hidden Layer 1)= 235200 Gewichte; 
-        # jedes Neuron im Hidden Layer 1 hat jeweils 784 Gewichte (1 pro Pixel) + 1 Bias (Wie schnell feuert Neuron) = 785 Parameter je Neuron
-        self.fc2 = nn.Linear(300, 100)
-        # fc2: Fully Connected Layer 2
-        # 300 Neuronen (Hidden Layer 1) * 100 Neuronen (Hidden Layer 2) = 30000 Gewichte; 
-        # jedes Neuron im Hidden Layer 2 hat jeweils 300 Gewichte (1 pro Neuron im Hidden Layer 1) + 1 Bias = 301 Parameter je Neuron
-        self.fc3 = nn.Linear(100, 10) 
-        # Ausgabeschicht mit 10 Neuronen für die 10 MNIST Klassen (Ziffern 0-9)
-
-    def forward(self, x):
-        x = torch.flatten(x, 1) # vorher: [64, 1, 28, 28] 64 Bilder, 1 Kanal, 28 Zeilen, 28 Spalten, nachher: [64, 784] 64 Bilder, je eine lange Reihe aus 784 Zahlen
-        x = self.fc1(x) # Neuronen im Hidden Layer 1 berechnen ihre Werte, Input: 784 Zahlen, Output: 300 Zahlen
-        x = F.relu(x) # Aktivierungsfunktion ReLU (Rectified Linear Unit) auf die 300 Zahlen anwenden, negative Werte werden zu 0
-        x = self.fc2(x)
-        x = F.relu(x)
-        x = self.fc3(x)
-        output = F.log_softmax(x, dim=1) # Aktivierungsfunktion Softmax auf die 10 Zahlen anwenden, dim=1 bedeutet, dass die Softmax-Funktion auf die Spalten angewendet wird (also auf die 10 Zahlen je Bild)
-        # Bei softmax Normalisiert output zwischen 0 u. 1 also auf wahrscheinlichkeiten , sodass die Summe der Ausgabeschicht 1 ist, log_softmax das dann logarithmiert
-        # bei log_softmax Werte <= 0, je näher an 0, desto wahrscheinlicher;
-        return output
 
 
 

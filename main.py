@@ -255,8 +255,11 @@ for epoch in range (1, ANZAHL_EPOCHS + 1):
     saved_accuracy = None if aborted else test_one_epoch(lenet300100, test_loader)
 
     #Losses je iteration (Batch) der Epoche speichern, enumerate erzeugt Tupel (Index, Wert) also (Iteration, Loss)
+    # Test-Accuracy nur in der letzten Iteration der Epoche, sonst leer. Da TestAcc nach der letzten Iteration der Epoche berechnet
+    last_i = len(saved_losses) - 1
     for i, l in enumerate(saved_losses): 
-        rows.append({"epoch": epoch, "iteration": i, "loss": l, "test_acc": saved_accuracy})
+        acc = saved_accuracy if i == last_i else None
+        rows.append({"epoch": epoch, "iteration": i, "loss": l, "test_acc": acc})
 
     if aborted:
         break

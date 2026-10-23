@@ -9,6 +9,9 @@ import torch.nn.functional as F
 
 from pytorchfi.core import fault_injection
 
+import math
+import csv, os
+
 from dataclasses import dataclass
 
 @dataclass
@@ -78,6 +81,7 @@ def inject_weight_fault(model, pfi, fault):
 def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
     model.train() # Trainingsmodus aktivieren 
+    saved_losses = []
     for batch_idx, (images, labels) in enumerate(train_loader):
         optimizer.zero_grad()               # alte Gradienten Buffer leeren
         output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
@@ -85,12 +89,22 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
         loss.backward()                     # Gradienten für alle Parameter
         optimizer.step()                    # Gewichte anpassen
 
+        saved_losses.append(loss.item())
+
+        if batch_idx % 100 == 0:
+            print(f"Epoche {epoch} | Iteration {batch_idx} | Loss {loss.item():.4f}")
+
+
+        # Trainingsabbruch bei NaN oder inf
+        if not math.isfinite(loss.item()):        # NaN oder inf
+            print(f"Abbruch: Loss {loss.item()} in Epoche {epoch}, Iteration {batch_idx}")
+            return saved_losses, True # True = abgebrochen
+        
         #FI
         if fault is not None and epoch == fault.epoch and batch_idx == fault.iteration:
             inject_weight_fault(model, pfi, fault)
 
-        if batch_idx % 100 == 0: #Ausgabe alle 100 Batches
-            print(f"Epoche {epoch} | Iteration {batch_idx} | Loss {loss.item():.4f}")
+    return saved_losses, False # False = nicht abgebrochen
 
 def test_one_epoch(model, test_loader):
     model.eval() # Testmodus aktivieren
@@ -101,7 +115,10 @@ def test_one_epoch(model, test_loader):
             pred = output.argmax(dim=1) # argmax gibt Index größten Wertes zurück, also vorhergesagte Ziffer, dim=1 Ergebnis je Zeile also Bild jede Spalte prüfen
             #Vegleichen Label mit Vorhersage   
             correct_images = correct_images + (pred == labels).sum().item()
-    print(f"Test-Accuracy: {correct_images / len(test_loader.dataset):.2%}")
+    
+    saved_accuracy = correct_images / len(test_loader.dataset)
+    print(f"Test-Accuracy: {saved_accuracy:.2%}")
+    return saved_accuracy
 
 # Setzen Seed für Reproduzierbarkeit
 ##Globalers Zufallsgenerator PyTorch
@@ -161,13 +178,32 @@ optimizer = torch.optim.SGD(lenet300100.parameters(),
 
 
 
-fault = None # Golden Run
-#fault = WeightFault(epoch=1, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31)
-#Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+#fault = None # Golden Run
+fault = WeightFault(epoch=3, iteration=900, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
 
 ANZAHL_EPOCHS = 3
 
+rows = []
 for epoch in range (1, ANZAHL_EPOCHS + 1):
-    train_one_epoch(lenet300100, train_loader, optimizer, epoch, pfi, fault)
-    test_one_epoch(lenet300100, test_loader)
+    saved_losses, aborted = train_one_epoch(lenet300100, train_loader, optimizer, epoch, pfi, fault)
+    saved_accuracy = None if aborted else test_one_epoch(lenet300100, test_loader)
 
+    #Losses je iteration (Batch) der Epoche speichern, enumerate erzeugt Tupel (Index, Wert) also (Iteration, Loss)
+    for i, l in enumerate(saved_losses): 
+        rows.append({"epoch": epoch, "iteration": i, "loss": l, "test_acc": saved_accuracy})
+
+    if aborted:
+        break
+
+    # Ergebnisse in csv Datei speichern
+    os.makedirs("ergebnisse", exist_ok=True)
+    if fault is None:
+        name = "golden"
+    else:
+        name = f"e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
+
+    with open(f"ergebnisse/{name}.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
+        writer.writeheader()
+        writer.writerows(rows)
+print(f"Gespeichert: ergebnisse/{name}.csv")

@@ -64,6 +64,13 @@ class PreActivationFault:
     neuron: int            # welches Neuron der Schicht
     bit_pos: int           # welches Bit kippt
 
+@dataclass
+class BiasFault:
+    epoch: int       # in welcher Epoche
+    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    fc_layer: int    # Schicht
+    neuron: int      # welches Neuron der Schicht, dessen Bias kippt
+    bit_pos: int     # welches Bit kippt
 
 def fault_name(fault):
     # Dateiname für die Ergebnisse
@@ -73,6 +80,8 @@ def fault_name(fault):
         return f"weight_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
     if isinstance(fault, PreActivationFault):
         return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
+    if isinstance(fault, BiasFault):
+        return f"bias_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
 
 
 
@@ -135,6 +144,24 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
 
     return loss
 
+def inject_bias_fault(model, fault):
+    # Bias direkt im Trainingsmodell verfälschen (reines PyTorch, PyTorchFI kann nur Gewichte)
+    layers = []
+    for m in model.modules(): # alle Bausteine des Modells durchgehen
+        if isinstance(m, nn.Linear):   # nur Linear-Schichten behalten
+            layers.append(m)
+    b = layers[fault.fc_layer].bias # Bias-Vektor der Schich
+    before = b[fault.neuron].item()
+
+    with torch.no_grad(): # Parameter direkt ändern ohne PyTorch als Rechenschritt mitschreibt
+        b[fault.neuron] = flip_bit(b[fault.neuron], fault.bit_pos)
+
+    print(f"Injektion Bias: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
+          f"{before:.6f} -> {b[fault.neuron].item():.6e}")
+
+
+
+
 def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
     model.train() # Trainingsmodus aktivieren 
@@ -143,9 +170,11 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
         optimizer.zero_grad()               # alte Gradienten Buffer leeren
         fault_now = fault is not None and epoch == fault.epoch and batch_idx == fault.iteration # True, wenn in dieser Epoche und Iteration ein Fehler injiziert werden soll
 
-        #FI - Gewichte: vor dem Forward-Pass dieser Iteration (= nach step() der vorherigen)
+        #FI - Gewichte/Bias: vor dem Forward-Pass dieser Iteration (= nach step() der vorherigen)
         if fault_now and isinstance(fault, WeightFault):
             inject_weight_fault(model, pfi, fault)
+        if fault_now and isinstance(fault, BiasFault):
+            inject_bias_fault(model, fault)
 
         # FI - Aktivierungen: Forward/Backward mit Fehler statt normalem Forward/Backward
         if fault_now and isinstance(fault, PreActivationFault):
@@ -244,10 +273,10 @@ optimizer = torch.optim.SGD(lenet300100.parameters(),
 
 
 
-#fault = None # Golden Run
+fault = None # Golden Run
 #fault = WeightFault(epoch=3, iteration=900, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
-fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
-
+#fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
+#fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
 
 ANZAHL_EPOCHS = 1
 

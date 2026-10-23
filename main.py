@@ -17,13 +17,35 @@ from dataclasses import dataclass
 @dataclass
 class WeightFault:
     epoch: int       # in welcher Epoche
-    iteration: int   # nach welcher Iteration (batch_idx)
+    iteration: int   # in welcher Iteration (batch_idx)
     fc_layer: int       # PyTorch-Layer-Nummer (0 = fc1, 1 = fc2, 2 = fc3)
     k: int           # welches Neuron dieser Schicht (Zeile der Gewichtsmatrix)
     dim1: int        # welcher Eingang bzw Sender aus der Schicht(Spalte der Gewichtsmatrix)
     bit_pos: int     # welches Bit kippt (31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse)
     
     #Gewichtsmatrix hat Form [Neuronen, Eingänge] also [k, dim1]
+
+@dataclass
+class PreActivationFault:
+    # verfälscht die Ausgabe eines Wertes für eine Sample eines Neurons einer Linear-Schicht VOR Aktivierung (Prä-Aktivierung)
+    epoch: int             # in welcher Epoche
+    iteration: int         # in welcher Iteration (batch_idx)
+    fc_layer: int          # Schicht, deren Ausgabe verfälscht wird (0 = fc1, 1 = fc2, 2 = fc3)
+    sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch (0–63, im letzten Batch einer Epoche nur 0–31)
+    neuron: int            # welches Neuron der Schicht
+    bit_pos: int           # welches Bit kippt
+
+
+def fault_name(fault):
+    # Dateiname für die Ergebnisse
+    if fault is None:
+        return "golden"
+    if isinstance(fault, WeightFault):
+        return f"weight_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
+    if isinstance(fault, PreActivationFault):
+        return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
+
+
 
 class LeNet300100(nn.Module):
     # Aktivierungsfunktionen log_Softmax und Relu
@@ -76,7 +98,40 @@ def inject_weight_fault(model, pfi, fault):
 
     print(f"Injektion: fc Layer {fault.fc_layer}, Gewicht [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: "
           f"{before:.6f} -> {w[fault.k, fault.dim1].item():.6e}")
-    
+
+def inject_pre_activation_fault(model, pfi, fault, images, labels):
+    # Forward- und Backward-Pass mit Aktivierungsfehler, ersetzt den normalen Forward/Backward
+
+    #Verfälschung eines einzelnen Werts: die Ausgabe eines Neurons einer Fully-Connected-
+    #Schicht für ein Sample im Batch, während des Forward-Passes zwischen der Berechnung der
+    #Schicht (gewichtete Summe + Bias) und der Aktivierungsfunktion (Prä-Aktivierung)
+    def hook(_module, _inputs, output):
+        # von PyTorchFI an jede Linear-Schicht der Kopie gehängt, von PyTorch im Forward-Pass nach jeder Linear-Schicht aufgerufen
+        if pfi.get_current_layer() == fault.fc_layer:     # nur in der gewünschten Schicht
+            before = output[fault.sample_in_batch, fault.neuron] # Lesen Wert Neuron für Sample im Batch vor Aktivierung
+            after = flip_bit(before, fault.bit_pos) # Kippen des Bit in diesem Wert
+
+            corrupted = output.detach().clone() # Kopie der Ausgabe der gesamten Schicht
+            corrupted[fault.sample_in_batch, fault.neuron] = after   # gekippten Wert eintragen
+            print(f"Injektion Prä-Aktivierung: fc Layer {fault.fc_layer}, Batch Sample {fault.sample_in_batch}, "
+                  f"Neuron {fault.neuron}, Bit {fault.bit_pos}: {before.item():.6f} -> {after.item():.6e}")
+            pfi.updateLayer()
+            return output - output.detach() + corrupted # Ausgabe der Schicht im Forward-Pass wird durch die Kopie ersetzt, die den Fehler enthält
+        pfi.updateLayer() # Schichtzähler weiter, auch wenn nichts verfälscht wurde
+
+    # Modell Kopie corrupt mit aktuellem Trainingsstand + Hook an jeder Linear-Schicht;
+    # batch/layer_num/dim1 dienen nur der Grenzprüfung
+    corrupt = pfi.declare_neuron_fi(batch=[fault.sample_in_batch], layer_num=[fault.fc_layer], dim1=[fault.neuron],
+                                    dim2=[None], dim3=[None], function=hook)
+    output = corrupt(images) # Forward durch die Kopie; Hook greift nach jeder Schicht
+    loss = F.nll_loss(output, labels) # Loss berechnet mit dem verfälschten Wert
+    loss.backward() # Backward durch die Kopie
+
+    # Gradienten der Kopie (berechnet mit dem verfälschten Wert) ins Trainingsmodell übertragen, damit optimizer.step() sie verwendet
+    for p, pc in zip(model.parameters(), corrupt.parameters()):
+        p.grad = pc.grad
+
+    return loss
 
 def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
@@ -84,9 +139,21 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
     saved_losses = []
     for batch_idx, (images, labels) in enumerate(train_loader):
         optimizer.zero_grad()               # alte Gradienten Buffer leeren
-        output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
-        loss = F.nll_loss(output, labels)   # wie falsch?, Loss berechnen mit negative Log-Likelihood, labels sind die richtigen Ziffern, output die Vorhersagen des Modells
-        loss.backward()                     # Gradienten für alle Parameter
+        fault_now = fault is not None and epoch == fault.epoch and batch_idx == fault.iteration # True, wenn in dieser Epoche und Iteration ein Fehler injiziert werden soll
+
+        #FI - Gewichte: vor dem Forward-Pass dieser Iteration (= nach step() der vorherigen)
+        if fault_now and isinstance(fault, WeightFault):
+            inject_weight_fault(model, pfi, fault)
+
+        # FI - Aktivierungen: Forward/Backward mit Fehler statt normalem Forward/Backward
+        if fault_now and isinstance(fault, PreActivationFault):
+            loss = inject_pre_activation_fault(model, pfi, fault, images, labels)
+
+        else:
+            output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
+            loss = F.nll_loss(output, labels)   # wie falsch?, Loss berechnen mit negative Log-Likelihood, labels sind die richtigen Ziffern, output die Vorhersagen des Modells
+            loss.backward()                     # Gradienten für alle Parameter
+
         optimizer.step()                    # Gewichte anpassen
 
         saved_losses.append(loss.item())
@@ -99,10 +166,7 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
         if not math.isfinite(loss.item()):        # NaN oder inf
             print(f"Abbruch: Loss {loss.item()} in Epoche {epoch}, Iteration {batch_idx}")
             return saved_losses, True # True = abgebrochen
-        
-        #FI
-        if fault is not None and epoch == fault.epoch and batch_idx == fault.iteration:
-            inject_weight_fault(model, pfi, fault)
+    
 
     return saved_losses, False # False = nicht abgebrochen
 
@@ -179,9 +243,11 @@ optimizer = torch.optim.SGD(lenet300100.parameters(),
 
 
 #fault = None # Golden Run
-fault = WeightFault(epoch=3, iteration=900, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+#fault = WeightFault(epoch=3, iteration=900, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
 
-ANZAHL_EPOCHS = 3
+
+ANZAHL_EPOCHS = 1
 
 rows = []
 for epoch in range (1, ANZAHL_EPOCHS + 1):
@@ -195,15 +261,12 @@ for epoch in range (1, ANZAHL_EPOCHS + 1):
     if aborted:
         break
 
-    # Ergebnisse in csv Datei speichern
-    os.makedirs("ergebnisse", exist_ok=True)
-    if fault is None:
-        name = "golden"
-    else:
-        name = f"e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
+# Ergebnisse in csv Datei speichern
+os.makedirs("ergebnisse", exist_ok=True)
+name = fault_name(fault)
 
-    with open(f"ergebnisse/{name}.csv", "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
-        writer.writeheader()
-        writer.writerows(rows)
+with open(f"ergebnisse/{name}.csv", "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
+    writer.writeheader()
+    writer.writerows(rows)
 print(f"Gespeichert: ergebnisse/{name}.csv")

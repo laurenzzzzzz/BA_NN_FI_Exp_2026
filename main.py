@@ -111,7 +111,7 @@ def inject_weight_fault(model, pfi, fault):
           f"{before:.6f} -> {w[fault.k, fault.dim1].item():.6e}")
 
 def inject_pre_activation_fault(model, pfi, fault, images, labels):
-    # Forward- und Backward-Pass mit Aktivierungsfehler, ersetzt den normalen Forward/Backward
+    # Forward- und Backward-Pass mit Fehler in Netzeingabe, ersetzt den normalen Forward/Backward
 
     #Verfälschung eines einzelnen Werts: die Ausgabe eines Neurons einer Fully-Connected-
     #Schicht für ein Sample im Batch, während des Forward-Passes zwischen der Berechnung der
@@ -134,7 +134,7 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
     # batch/layer_num/dim1 dienen nur der Grenzprüfung
     corrupt = pfi.declare_neuron_fi(batch=[fault.sample_in_batch], layer_num=[fault.fc_layer], dim1=[fault.neuron],
                                     dim2=[None], dim3=[None], function=hook)
-    output = corrupt(images) # Forward durch die Kopie; Hook greift nach jeder Schicht
+    output = corrupt(images) # Forward durch die Kopie; Hook greift in jeder Neuronen Schicht (fc1, fc2, ....) nach der Netzeingabe vor der Aktiverungsfunktion
     loss = F.nll_loss(output, labels) # Loss berechnet mit dem verfälschten Wert
     loss.backward() # Backward durch die Kopie
 

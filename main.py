@@ -95,6 +95,14 @@ class BiasGradFault:
     fc_layer: int    # FC-Schicht 
     neuron: int      # Ausgang der FC-Schicht = Index in bias.grad (out_features)
     bit_pos: int     # welches Bit kippt
+@dataclass
+class DataGradFault:
+    epoch: int             # in welcher Epoche
+    iteration: int         # in welcher Iteration (batch_idx) der Fehler wirkt
+    fc_layer: int          # FC-Schicht, in die h hineingeht: 1 = fc2, 2 = fc3
+    sample_in_batch: int   # Position des Bilds im Batch
+    dim1: int              # Eingang der FC-Schicht (Index in in_features): fc2 0–299, fc3 0–99
+    bit_pos: int           # welches Bit kippt
 
 def fault_name(fault):
     # Dateiname für die Ergebnisse
@@ -110,6 +118,9 @@ def fault_name(fault):
         return f"wgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
     if isinstance(fault, BiasGradFault):
         return f"bgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
+    if isinstance(fault, DataGradFault):
+        return f"dgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_d{fault.dim1}_b{fault.bit_pos}"
+    
 
 
 
@@ -201,7 +212,23 @@ def inject_bias_grad_fault(model, fault):
     grad[fault.neuron] = flip_bit(grad[fault.neuron], fault.bit_pos)
     print(f"Injektion Bias-Gradient: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.neuron].item():.6e}")
 
+def inject_data_grad_fault(model, fault, images, labels):
+    layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
 
+    def hook(_module, grad_input, _grad_output):
+        # grad_input[0] = dL/dh, Gradient der Daten, die in diese FC-Schicht hineingehen, Form [Batch, in_features]
+        g = grad_input[0].clone()
+        before = g[fault.sample_in_batch, fault.dim1].item()
+        g[fault.sample_in_batch, fault.dim1] = flip_bit(g[fault.sample_in_batch, fault.dim1], fault.bit_pos)
+        print(f"Injektion Data Gradient: fc Layer {fault.fc_layer}, Sample {fault.sample_in_batch}, Eingang {fault.dim1}, Bit {fault.bit_pos}: {before:.6e} -> {g[fault.sample_in_batch, fault.dim1].item():.6e}")
+        return (g,) #g, Tupel mit einem Element: Tensor g #ersetzt grad_input, wird so an die vorherige Schicht weitergereicht
+
+    handle = layers[fault.fc_layer].register_full_backward_hook(hook)
+    output = model(images)
+    loss = F.nll_loss(output, labels)
+    loss.backward()
+    handle.remove()
+    return loss
 
 def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
@@ -220,6 +247,11 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
         # FI - Aktivierungen: Forward/Backward mit Fehler statt normalem Forward/Backward
         if fault_now and isinstance(fault, PreActivationFault):
             loss = inject_pre_activation_fault(model, pfi, fault, images, labels)
+
+        # FI - Gradienten der Eingabedaten der Schichten: nach backward() der aktuellen Iteration, vor step()
+        elif fault_now and isinstance(fault, DataGradFault):
+            loss = inject_data_grad_fault(model, fault, images, labels)
+
         else:
             output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
             loss = F.nll_loss(output, labels)   # wie falsch?, Loss berechnen mit negative Log-Likelihood, labels sind die richtigen Ziffern, output die Vorhersagen des Modells
@@ -451,6 +483,7 @@ ANZAHL_EPOCHS = 1
 #fault = BiasFault(epoch=1, iteration=937, fc_layer=2, neuron=3, bit_pos=30)
 
 #fault = WeightGradFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) 
-fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
+#fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
+fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
 run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)

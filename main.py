@@ -77,7 +77,14 @@ class PreActivationFault:
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch (0–63, im letzten Batch einer Epoche nur 0–31)
     neuron: int            # welches Neuron der Schicht
     bit_pos: int           # welches Bit kippt
-
+@dataclass
+class PostActivationFault:
+    epoch: int             # in welcher Epoche
+    iteration: int         # in welcher Iteration (batch_idx) der Fehler wirkt
+    fc_layer: int          # FC-Schicht, deren Ausgabe verfälscht wird (auf Grafik h nach Aktivierung)
+    sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im akutellen Batch
+    neuron: int            # Neuron der Schicht, dessen Ausgabe verfälscht wird
+    bit_pos: int           # welches Bit kippt
 
 #Gradientenfehler entsteht erst nach der Loss-Berechnung, sichtbar wird  also erst im Loss der nächsten Iteration
 @dataclass
@@ -114,6 +121,8 @@ def fault_name(fault):
         return f"bias_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
     if isinstance(fault, PreActivationFault):
         return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
+    if isinstance(fault, PostActivationFault):
+        return f"postact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
     if isinstance(fault, WeightGradFault):
         return f"wgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
     if isinstance(fault, BiasGradFault):
@@ -183,6 +192,27 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
 
     return loss
 
+def inject_post_activation_fault(model, fault, images, labels):
+    layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
+
+    def hook(_module, inputs):
+        # inputs[0] = h = Aktivierungsfunktion(Ausgabe von layers[fault.fc_layer]), Form [Batch, out_features]
+        h = inputs[0]
+        corrupted = h.detach().clone()
+        before = corrupted[fault.sample_in_batch, fault.neuron].item()
+        corrupted[fault.sample_in_batch, fault.neuron] = flip_bit(corrupted[fault.sample_in_batch, fault.neuron], fault.bit_pos)
+        print(f"Injektion Post-Aktivierung: fc Layer {fault.fc_layer}, Sample {fault.sample_in_batch}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {corrupted[fault.sample_in_batch, fault.neuron].item():.6e}")
+        return (h - h.detach() + corrupted,)   # Wert = verfälscht, Gradient fließt unverändert zu h zurück
+
+    # h existiert erst als Eingang der nächsten FC-Schicht, deshalb Hook an fc_layer + 1
+    handle = layers[fault.fc_layer + 1].register_forward_pre_hook(hook)
+    output = model(images)
+    loss = F.nll_loss(output, labels)
+    loss.backward()
+    handle.remove()
+    return loss
+
+
 def inject_bias_fault(model, fault):
     # Bias direkt im Trainingsmodell verfälschen (reines PyTorch, PyTorchFI kann nur Gewichte)
     layers = []
@@ -244,13 +274,19 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
         if fault_now and isinstance(fault, BiasFault):
             inject_bias_fault(model, fault)
 
-        # FI - Aktivierungen: Forward/Backward mit Fehler statt normalem Forward/Backward
+        # FI - Prä Aktivierungen: Forward/Backward mit Fehler statt normalem Forward/Backward
         if fault_now and isinstance(fault, PreActivationFault):
             loss = inject_pre_activation_fault(model, pfi, fault, images, labels)
 
-        # FI - Gradienten der Eingabedaten der Schichten: nach backward() der aktuellen Iteration, vor step()
+        # FI - Post Aktivierung: im Forward-Pass, zwischen Aktivierung und nächster FC-Schicht
+        elif fault_now and isinstance(fault, PostActivationFault):
+            loss = inject_post_activation_fault(model, fault, images, labels)
+
+        # FI - Data Gradient Gradienten der Eingabedaten der Schichten: nach backward() der aktuellen Iteration, vor step()
         elif fault_now and isinstance(fault, DataGradFault):
             loss = inject_data_grad_fault(model, fault, images, labels)
+
+        
 
         else:
             output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
@@ -478,12 +514,14 @@ ANZAHL_EPOCHS = 1
 #  Gewicht von Neuron 6 (dim1) Hidden Layer 2 in fc3 zum Ausgabe Neuron 6 (Ziffer 6)
 
 #fault = PreActivationFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30)
+fault = PostActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
+
 #fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
 #fault = BiasFault(epoch=1, iteration=500, fc_layer=2, neuron=3, bit_pos=30)
 #fault = BiasFault(epoch=1, iteration=937, fc_layer=2, neuron=3, bit_pos=30)
 
 #fault = WeightGradFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) 
 #fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
-fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
+#fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
 run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)

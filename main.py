@@ -11,6 +11,7 @@ from pytorchfi.core import fault_injection
 
 import math
 import csv, os
+from pathlib import Path
 
 from dataclasses import dataclass
 
@@ -215,92 +216,113 @@ def test_one_epoch(model, test_loader):
     print(f"Test-Accuracy: {saved_accuracy:.2%}")
     return saved_accuracy
 
-# Setzen Seed für Reproduzierbarkeit
-##Globalers Zufallsgenerator PyTorch
-torch.manual_seed(5) # Seed für Initialisierung, Gewichte, ...
 
-##Zufallsgenerator für DataLoader
-data_gen = torch.Generator().manual_seed(5)  
-
-##Zufallsgenerator für Fehlerinjektion
-fi_gen = torch.Generator().manual_seed(5)
-
-
-
+# =============================================================================
+# Daten (enthalten keinen Zufall deshalb nur einmal geladen)
+# =============================================================================
 #https://github.com/pytorch/examples/blob/main/mnist/main.py
-#Daten für Modell
 transform = transforms.Compose([
     transforms.ToTensor(), #Daten in Tensor umwandeln
     transforms.Normalize((0.1307,), (0.3081,)),
 ])
 #MNIST Datensatz (Schon in Trainings und Testdaten aufgeteilt, 60k Trainingsbilder, 10k Testbilder)
 train_set = datasets.MNIST("./data", train=True, download=True, transform=transform)
-test_set = datasets.MNIST('./data', train=False,transform=transform)
+test_set = datasets.MNIST("./data", train=False, transform=transform)
 
 
-train_loader = DataLoader(train_set, batch_size=64, shuffle=True, generator=data_gen)
-test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall
+# Modelle über  Namen auswählbar
+MODELS = {
+    "lenet300100": LeNet300100,
+}
 
 
-# Model prep
-lenet300100 = LeNet300100()
-#print(lenet300100)
+def run_training(model_name, seed, fault, epochs):
+    #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
+    # Alles was vom Zufall abhängt wird hier angelegt immer selbe Reihenfolge
+
+    ##Globaler Zufallsgenerator PyTorch: Startgewichte, Probedurchlauf von PyTorchFI,..
+    torch.manual_seed(seed)
+    ##Zufallsgenerator für DataLoader
+    data_gen = torch.Generator().manual_seed(seed)
+    ##Zufallsgenerator für Fehlerinjektion (noch ungenutzt später für evtl. zufällige Fehlerpositionen)
+    fi_gen = torch.Generator().manual_seed(seed)
+
+    train_loader = DataLoader(train_set, batch_size=64, shuffle=True, generator=data_gen)
+    test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall
+
+    # Modell
+    model = MODELS[model_name]()
+
+    #FI objekt #https://colab.research.google.com/drive/1BMB4LbsTU_K_YXUFzRyfIynpGu5Yhr1Y#scrollTo=z9ZyhPGkP7b5
+    ##The most important information here is the table listed under "Layer Info". This table provides the values that can be used in the next section to specify where an error can be injected into.
+    pfi = fault_injection(model,
+                          64, # Batch Size
+                          input_shape=[1,28,28], #Eingabeschicht
+                          layer_types=[torch.nn.Linear],
+                          use_cuda=False,
+                          )
+
+    optimizer = torch.optim.SGD(model.parameters(),
+                                lr=1e-2, #Lernrate fest
+                                #momentum=0.9
+                                # Ohne Momentum: Jeder Schritt hängt nur vom aktuellen Gradienten ab; gewicht = gewicht − lr × gradient
+                                # Mit Momentum: Gedächtnis über vorherige Gewichtsänderung v= 0.9 x v + gradient; gewicht = gewicht − lr × v
+                                )
+
+    rows = []
+    for epoch in range (1, epochs + 1):
+        saved_losses, aborted = train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault)
+        saved_accuracy = None if aborted else test_one_epoch(model, test_loader)
+
+        #Losses je iteration (Batch) der Epoche speichern, enumerate erzeugt Tupel (Index, Wert) also (Iteration, Loss)
+        # Test-Accuracy nur in der letzten Iteration der Epoche, sonst leer. Da TestAcc nach der letzten Iteration der Epoche berechnet
+        last_i = len(saved_losses) - 1
+        for i, l in enumerate(saved_losses):
+            acc = saved_accuracy if i == last_i else None
+            rows.append({"epoch": epoch, "iteration": i, "loss": l, "test_acc": acc})
+
+        if aborted:
+            break
+
+    return rows
 
 
-#FI objekt
-pfi= fault_injection(lenet300100, 
-                     64, # Batch Size
-                     input_shape=[1,28,28], #Eingabeschicht
-                     layer_types=[torch.nn.Linear],
-                     use_cuda=False,
-                     )
-pfi.print_pytorchfi_layer_summary()
-#The most important information here is the table listed under "Layer Info". This table provides the values that can be used in the next section to specify where an error can be injected into.
-#https://colab.research.google.com/drive/1BMB4LbsTU_K_YXUFzRyfIynpGu5Yhr1Y#scrollTo=z9ZyhPGkP7b5
+def save_rows(rows, path):
+    # Ergebnisse in csv Datei speichern
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Gespeichert: {path}")
 
 
+def run_experiment(model_name, seed, fault, epochs):
+    # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
+    # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
+    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    # Golden Run automatisch ausführen, falls es für diesen Ordner noch keinen gibt
+    golden_path = folder / "golden.csv"
+    if not golden_path.exists():
+        print(f"Kein Golden Run in {folder}, wird zuerst ausgeführt")
+        save_rows(run_training(model_name, seed, None, epochs), golden_path)
+
+    # Fehlerlauf
+    if fault is not None:
+        save_rows(run_training(model_name, seed, fault, epochs), folder / f"{fault_name(fault)}.csv")
 
 
-#params = list(lenet300100.parameters())
-#print("Number of parameters in the model:", len(params))
-#print("Size of the first parameter (conv1's .weight):", params[0].size())
-optimizer = torch.optim.SGD(lenet300100.parameters(), 
-                            lr=1e-2, #Lernrate fest
-                            #momentum=0.9 
-                            # Ohne Momentum: Jeder Schritt hängt nur vom aktuellen Gradienten ab; gewicht = gewicht − lr × gradient
-                            # Mit Momentum: Gedächtnis über vorherige Gewichtsänderung v= 0.9 x v + gradient; gewicht = gewicht − lr × v
-                            )
-
-
-
-fault = None # Golden Run
-#fault = WeightFault(epoch=3, iteration=900, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
-#fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
-#fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
-
+# =============================================================================
+# Lauf festlegen und starten
+# =============================================================================
+MODEL_NAME = "lenet300100"
+SEED = 5
 ANZAHL_EPOCHS = 1
 
-rows = []
-for epoch in range (1, ANZAHL_EPOCHS + 1):
-    saved_losses, aborted = train_one_epoch(lenet300100, train_loader, optimizer, epoch, pfi, fault)
-    saved_accuracy = None if aborted else test_one_epoch(lenet300100, test_loader)
+#fault = None # nur Golden Run
+#fault = WeightFault(epoch=1, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+#fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
+fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
 
-    #Losses je iteration (Batch) der Epoche speichern, enumerate erzeugt Tupel (Index, Wert) also (Iteration, Loss)
-    # Test-Accuracy nur in der letzten Iteration der Epoche, sonst leer. Da TestAcc nach der letzten Iteration der Epoche berechnet
-    last_i = len(saved_losses) - 1
-    for i, l in enumerate(saved_losses): 
-        acc = saved_accuracy if i == last_i else None
-        rows.append({"epoch": epoch, "iteration": i, "loss": l, "test_acc": acc})
-
-    if aborted:
-        break
-
-# Ergebnisse in csv Datei speichern
-os.makedirs("ergebnisse", exist_ok=True)
-name = fault_name(fault)
-
-with open(f"ergebnisse/{name}.csv", "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
-    writer.writeheader()
-    writer.writerows(rows)
-print(f"Gespeichert: ergebnisse/{name}.csv")
+run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)

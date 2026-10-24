@@ -2,3 +2,5 @@ torch
 pytorchfi
 
 torchvision
+
+matplotlib

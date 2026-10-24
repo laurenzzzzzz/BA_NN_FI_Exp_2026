@@ -13,6 +13,11 @@ import math
 import csv, os
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg") # Nur Datei generieren, keine GUI
+import matplotlib.pyplot as plt
+
+
 from dataclasses import dataclass
 
 class LeNet300100(nn.Module):
@@ -295,6 +300,71 @@ def save_rows(rows, path):
         writer.writerows(rows)
     print(f"Gespeichert: {path}")
 
+def read_rows(path):
+    # Liest eine Ergebnis-CSV: Loss je Iteration, Epoche je Iteration, Test-Accuracy je Epoche
+    losses, epochs, accs = [], [], {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            losses.append(float(r["loss"]))  # "nan" und "inf" werden korrekt zu float
+            epochs.append(int(r["epoch"]))
+            if r["test_acc"] != "":  # nur in der letzten Iteration jeder Epoche gefüllt
+                accs[int(r["epoch"])] = float(r["test_acc"])
+    return losses, epochs, accs
+
+def plot_run(golden_path, fault_path, fault):
+    # Vergleicht Fehlerlauf mit Golden Run und speichert Diagramm als PNG
+    g_loss, g_epochs, g_acc = read_rows(golden_path)
+    f_loss, _, f_acc = read_rows(fault_path)
+
+    # Fortlaufende x-Achse: Zeilennummer in der CSV (beide Dateien haben dieselbe Reihenfolge)
+    x_golden = range(len(g_loss))
+    x_fehler = range(len(f_loss))
+
+    # Abweichung je Iteration; zip hört beim kürzeren Lauf auf (Fehlerlauf bei Abbruch)
+    delta = [abs(f - g) for f, g in zip(f_loss, g_loss)]
+
+    # Injektionszeitpunkt auf der fortlaufenden Achse
+    iters_pro_epoche = g_epochs.count(1)
+    inj_x = (fault.epoch - 1) * iters_pro_epoche + fault.iteration
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(10, 6))
+
+    # Oben: Loss beider Läufe
+    ax1.plot(x_golden, g_loss, color="#2a78d6", linewidth=1, label="Golden Run")
+    ax1.plot(x_fehler, f_loss, color="#eb6834", linewidth=1, label="Fehlerlauf")
+    ax1.set_ylabel("Loss")
+    ax1.legend()
+
+    # Unten: Abweichung vom Golden Run
+    ax2.plot(range(len(delta)), delta, color="#eb6834", linewidth=1)
+    ax2.set_ylabel("|Loss Fehler - Loss Golden|")
+    ax2.set_xlabel("Iteration (fortlaufend über alle Epochen)")
+
+    for ax in (ax1, ax2):
+        ax.set_yscale("log", nonpositive="mask")  # Werte <= 0 (Δ = 0 vor der Injektion) nicht zeichnen
+        ax.axvline(inj_x, color="gray", linestyle="--", linewidth=1)
+
+    # Test-Accuracy der letzten Epoche; bei Abbruch gibt es im Fehlerlauf keine
+    last_epoch = max(g_acc)
+    acc_g = f"{g_acc[last_epoch]:.2%}"
+    if last_epoch in f_acc:
+        acc_f = f"{f_acc[last_epoch]:.2%}"
+    else:
+        acc_f = f"Abbruch bei Iteration {len(f_loss) - 1}"  # letzte Zeile ist die mit nan/inf
+    ax1.set_title(f"{fault_name(fault)} | Acc Golden {acc_g} | Fehler {acc_f}")
+
+    out = Path(fault_path).with_suffix(".png")  # gleicher Name wie die CSV
+    fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
+    print(f"Gespeichert: {out}")
+
+
+
+
+
+
+
+
 
 def run_experiment(model_name, seed, fault, epochs):
     # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
@@ -310,7 +380,9 @@ def run_experiment(model_name, seed, fault, epochs):
 
     # Fehlerlauf
     if fault is not None:
-        save_rows(run_training(model_name, seed, fault, epochs), folder / f"{fault_name(fault)}.csv")
+        fault_path = folder / f"{fault_name(fault)}.csv"
+        save_rows(run_training(model_name, seed, fault, epochs), fault_path)
+        plot_run(golden_path, fault_path, fault)
 
 
 # =============================================================================
@@ -321,10 +393,11 @@ SEED = 5
 ANZAHL_EPOCHS = 1
 
 #fault = None # nur Golden Run
-fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+#fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
 #  Gewicht von Neuron 6 (dim1) Hidden Layer 2 in fc3 zum Ausgabe Neuron 6 (Ziffer 6)
 
-#fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
+fault = PreActivationFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30)
 #fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
+#fault = BiasFault(epoch=1, iteration=500, fc_layer=2, neuron=3, bit_pos=30)
 
 run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)

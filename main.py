@@ -321,8 +321,10 @@ SEED = 5
 ANZAHL_EPOCHS = 1
 
 #fault = None # nur Golden Run
-#fault = WeightFault(epoch=1, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
+#  Gewicht von Neuron 6 (dim1) Hidden Layer 2 in fc3 zum Ausgabe Neuron 6 (Ziffer 6)
+
 #fault = PreActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
-fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
+#fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
 
 run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)

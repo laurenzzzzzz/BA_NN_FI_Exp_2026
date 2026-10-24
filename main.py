@@ -55,10 +55,18 @@ class WeightFault:
     iteration: int   # in welcher Iteration (batch_idx)
     fc_layer: int       # PyTorch-Layer-Nummer (0 = fc1, 1 = fc2, 2 = fc3)
     k: int           # welches Neuron dieser Schicht (Zeile der Gewichtsmatrix)
-    dim1: int        # welcher Eingang bzw Sender aus der Schicht(Spalte der Gewichtsmatrix)
+    dim1: int        # welcher Eingang bzw Sender aus der FC Schicht(Spalte der Gewichtsmatrix)
     bit_pos: int     # welches Bit kippt (31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse)
     
     #Gewichtsmatrix hat Form [Neuronen, Eingänge] also [k, dim1]
+
+@dataclass
+class BiasFault:
+    epoch: int       # in welcher Epoche
+    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    fc_layer: int    # Schicht
+    neuron: int      # welches Neuron der Schicht, dessen Bias kippt
+    bit_pos: int     # welches Bit kippt
 
 @dataclass
 class PreActivationFault:
@@ -70,12 +78,22 @@ class PreActivationFault:
     neuron: int            # welches Neuron der Schicht
     bit_pos: int           # welches Bit kippt
 
+
+#Gradientenfehler entsteht erst nach der Loss-Berechnung, sichtbar wird  also erst im Loss der nächsten Iteration
 @dataclass
-class BiasFault:
+class WeightGradFault:
     epoch: int       # in welcher Epoche
     iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
-    fc_layer: int    # Schicht
-    neuron: int      # welches Neuron der Schicht, dessen Bias kippt
+    fc_layer: int    # FC Schicht
+    k: int           # Empfänger Neuron dieser FC Schicht (Zeile der Gewichtsmatrix)
+    dim1: int        # Eingang bzw Sender aus der FC Schicht (Spalte der Gewichtsmatrix)
+    bit_pos: int     # welches Bit kippt
+@dataclass
+class BiasGradFault:
+    epoch: int       # in welcher Epoche
+    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    fc_layer: int    # FC-Schicht 
+    neuron: int      # Ausgang der FC-Schicht = Index in bias.grad (out_features)
     bit_pos: int     # welches Bit kippt
 
 def fault_name(fault):
@@ -84,10 +102,14 @@ def fault_name(fault):
         return "golden"
     if isinstance(fault, WeightFault):
         return f"weight_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
-    if isinstance(fault, PreActivationFault):
-        return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
     if isinstance(fault, BiasFault):
         return f"bias_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
+    if isinstance(fault, PreActivationFault):
+        return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
+    if isinstance(fault, WeightGradFault):
+        return f"wgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
+    if isinstance(fault, BiasGradFault):
+        return f"bgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
 
 
 
@@ -165,6 +187,19 @@ def inject_bias_fault(model, fault):
     print(f"Injektion Bias: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
           f"{before:.6f} -> {b[fault.neuron].item():.6e}")
 
+def inject_weight_grad_fault(model, fault):
+    layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
+    grad = layers[fault.fc_layer].weight.grad # Gewichtsgradient dL/dW von backward() gerade berechnet
+    before = grad[fault.k, fault.dim1].item()
+    grad[fault.k, fault.dim1] = flip_bit(grad[fault.k, fault.dim1], fault.bit_pos)
+    print(f"Injektion Gewichtsgradient: fc Layer {fault.fc_layer}, Gradient [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.k, fault.dim1].item():.6e}")
+
+def inject_bias_grad_fault(model, fault):
+    layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
+    grad = layers[fault.fc_layer].bias.grad # Bias-Gradient dL/db von backward() gerade berechnet
+    before = grad[fault.neuron].item()
+    grad[fault.neuron] = flip_bit(grad[fault.neuron], fault.bit_pos)
+    print(f"Injektion Bias-Gradient: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.neuron].item():.6e}")
 
 
 
@@ -185,11 +220,19 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
         # FI - Aktivierungen: Forward/Backward mit Fehler statt normalem Forward/Backward
         if fault_now and isinstance(fault, PreActivationFault):
             loss = inject_pre_activation_fault(model, pfi, fault, images, labels)
-
         else:
             output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
             loss = F.nll_loss(output, labels)   # wie falsch?, Loss berechnen mit negative Log-Likelihood, labels sind die richtigen Ziffern, output die Vorhersagen des Modells
             loss.backward()                     # Gradienten für alle Parameter
+
+        # FI - Gewichtsgradient: nach backward(), vor step()
+        if fault_now and isinstance(fault, WeightGradFault):
+            inject_weight_grad_fault(model, fault)
+
+        # FI - Biasgradient: nach backward(), vor step()
+        if fault_now and isinstance(fault, BiasGradFault):
+            inject_bias_grad_fault(model, fault)
+
 
         optimizer.step()                    # Gewichte anpassen
 
@@ -335,13 +378,19 @@ def plot_run(golden_path, fault_path, fault):
     ax1.set_ylabel("Loss")
     ax1.legend()
 
-    # Unten: Abweichung vom Golden Run
-    ax2.plot(range(len(delta)), delta, color="#eb6834", linewidth=1)
+    ax1.set_yscale("log")
+
+    # Unten: Abweichung vom Golden Run (log-Skala nur, wenn es überhaupt eine Abweichung gibt)
+    if any(d > 0 for d in delta):
+        ax2.plot(range(len(delta)), delta, color="#eb6834", linewidth=1)
+        ax2.set_yscale("log", nonpositive="mask")  # Werte <= 0 (Δ = 0 vor der Injektion) nicht zeichnen
+    else:
+        ax2.text(0.5, 0.5, "keine Abweichung im Loss", transform=ax2.transAxes,
+                 ha="center", va="center", color="gray")
     ax2.set_ylabel("|Loss Fehler - Loss Golden|")
     ax2.set_xlabel("Iteration (fortlaufend über alle Epochen)")
 
     for ax in (ax1, ax2):
-        ax.set_yscale("log", nonpositive="mask")  # Werte <= 0 (Δ = 0 vor der Injektion) nicht zeichnen
         ax.axvline(inj_x, color="gray", linestyle="--", linewidth=1)
 
     # Test-Accuracy der letzten Epoche; bei Abbruch gibt es im Fehlerlauf keine
@@ -396,8 +445,12 @@ ANZAHL_EPOCHS = 1
 #fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
 #  Gewicht von Neuron 6 (dim1) Hidden Layer 2 in fc3 zum Ausgabe Neuron 6 (Ziffer 6)
 
-fault = PreActivationFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30)
+#fault = PreActivationFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30)
 #fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
 #fault = BiasFault(epoch=1, iteration=500, fc_layer=2, neuron=3, bit_pos=30)
+#fault = BiasFault(epoch=1, iteration=937, fc_layer=2, neuron=3, bit_pos=30)
+
+#fault = WeightGradFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) 
+fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
 
 run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)

@@ -588,6 +588,27 @@ fault = None # nur Golden Run
 
 #fault = WeightGradFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) 
 #fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
-fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
+#fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
-run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+#run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+
+
+
+#Schleife für 10 Fehlerläufe
+
+FAULTS = [
+    WeightFault(epoch=3, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30),
+    WeightFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31),
+    BiasFault(epoch=5, iteration=937, fc_layer=2, neuron=3, bit_pos=30),
+    PreActivationFault(epoch=1, iteration=100, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30),
+    PostActivationFault(epoch=3, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=30),
+    WeightGradFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=30),
+    BiasGradFault(epoch=3, iteration=500, fc_layer=2, neuron=3, bit_pos=31),
+    DataGradFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=30),
+    WeightFault(epoch=5, iteration=700, fc_layer=1, k=3, dim1=0, bit_pos=22),
+    BiasFault(epoch=1, iteration=100, fc_layer=0, neuron=3, bit_pos=26),
+]
+
+for fault in FAULTS:
+    print(f"\n=== {fault_name(fault)} ===")
+    run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)

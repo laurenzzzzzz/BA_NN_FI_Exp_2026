@@ -261,7 +261,21 @@ def inject_data_grad_fault(model, fault, images, labels):
     handle.remove()
     return loss
 
-def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
+
+
+# WSD = Warmup, Stable, Decay, Lernratenplan: linearer Anstieg in Warmup-Phase, dann konstante Lernrate, dann lineares Abfallen in Decay-Phase
+def wsd_factor(step, total_steps, warmup=0.05, decay=0.10): #5% Warmup, 10% Decay
+    # Faktor für die Lernrate in Iteration step (0 ... total_steps-1), wird mit der maximalen Lernrate multipliziert
+    warmup_steps = round(warmup * total_steps)
+    decay_steps = round(decay * total_steps)
+    decay_start = total_steps - decay_steps
+    if step < warmup_steps: #Schritt ist in Warmup-Phase
+        return (step + 1) / warmup_steps          # Warmup: linear von klein bis 1
+    if step < decay_start:
+        return 1.0                                # Stable: volle Lernrate
+    return (total_steps - step) / decay_steps     # Decay: linear von 1 Richtung 0
+
+def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_scheduler=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
     model.train() # Trainingsmodus aktivieren 
     saved_losses = []
@@ -303,12 +317,16 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None):
             inject_bias_grad_fault(model, fault)
 
 
+        lr_now = optimizer.param_groups[0]["lr"]   # Lernrate dieser Iteration (für die Ausgabe)
         optimizer.step()                    # Gewichte anpassen
+        if lr_scheduler is not None:
+            lr_scheduler.step() 
+
 
         saved_losses.append(loss.item())
 
         if batch_idx % 100 == 0:
-            print(f"Epoche {epoch} | Iteration {batch_idx} | Loss {loss.item():.4f}")
+            print(f"Epoche {epoch} | Iteration {batch_idx} | LR {lr_now:.6f}  | Loss {loss.item():.4f}")
 
 
         # Trainingsabbruch bei NaN oder inf
@@ -353,7 +371,7 @@ MODELS = {
 }
 
 
-def run_training(model_name, seed, fault, epochs):
+def run_training(model_name, seed, fault, epochs, lr_schedule):
     #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
     # Alles was vom Zufall abhängt wird hier angelegt immer selbe Reihenfolge
 
@@ -380,15 +398,23 @@ def run_training(model_name, seed, fault, epochs):
                           )
 
     optimizer = torch.optim.SGD(model.parameters(),
-                                lr=1e-2, #Lernrate fest
+                                lr=1e-2, #Lernrate fest #Bzw. bei WSD die maximale Lernrate
                                 #momentum=0.9
                                 # Ohne Momentum: Jeder Schritt hängt nur vom aktuellen Gradienten ab; gewicht = gewicht − lr × gradient
                                 # Mit Momentum: Gedächtnis über vorherige Gewichtsänderung v= 0.9 x v + gradient; gewicht = gewicht − lr × v
                                 )
 
+    #Lernratenplan. Bei "constant" kein Scheduler, Lernrate bleibt fest
+    lr_scheduler = None
+    if lr_schedule == "wsd":
+        total_steps = epochs * len(train_loader)   # Iterationen über alle Epochen
+        lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: wsd_factor(step, total_steps)) #LambdaLR setzt die Lernrate auf lr × wsd_factor(step)
+
+
+
     rows = []
     for epoch in range (1, epochs + 1):
-        saved_losses, aborted = train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault)
+        saved_losses, aborted = train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault, lr_scheduler)
         saved_accuracy = None if aborted else test_one_epoch(model, test_loader)
 
         #Losses je iteration (Batch) der Epoche speichern, enumerate erzeugt Tupel (Index, Wert) also (Iteration, Loss)
@@ -484,10 +510,10 @@ def plot_run(golden_path, fault_path, fault):
 
 
 
-def run_experiment(model_name, seed, fault, epochs):
+def run_experiment(model_name, seed, fault, epochs, lr_schedule):
     # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
-    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}"
+    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_{lr_schedule}"
     folder.mkdir(parents=True, exist_ok=True)
 
     golden_path = folder / "golden.csv"
@@ -495,7 +521,7 @@ def run_experiment(model_name, seed, fault, epochs):
     # Golden Run: automatisch wenn er fehlt oder bewusst mit fault = None gestartet wird
     if fault is None or not golden_path.exists():
         new_path = folder / "golden_neu.csv"
-        save_rows(run_training(model_name, seed, None, epochs), new_path)
+        save_rows(run_training(model_name, seed, None, epochs, lr_schedule), new_path)
 
         if golden_path.exists() and filecmp.cmp(new_path, golden_path, shallow=False):
             print("Golden Run bitgleich reproduziert")
@@ -505,12 +531,10 @@ def run_experiment(model_name, seed, fault, epochs):
                 print("WARNUNG: neuer Golden Run weicht vom alten ab, alte Fehlerläufe in diesem Ordner passen nicht mehr dazu")
             new_path.replace(golden_path)   # neuen Golden Run als golden.csv übernehmen
 
-
-
     # Fehlerlauf
     if fault is not None:
         fault_path = folder / f"{fault_name(fault)}.csv"
-        save_rows(run_training(model_name, seed, fault, epochs), fault_path)
+        save_rows(run_training(model_name, seed, fault, epochs, lr_schedule), fault_path)
         plot_run(golden_path, fault_path, fault)
 
 
@@ -520,6 +544,7 @@ def run_experiment(model_name, seed, fault, epochs):
 MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
+LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run
 #fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
@@ -539,4 +564,4 @@ fault = None # nur Golden Run
 #fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
 #fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
-run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS)
+run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE)

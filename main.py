@@ -106,9 +106,9 @@ class BiasGradFault:
 class DataGradFault:
     epoch: int             # in welcher Epoche
     iteration: int         # in welcher Iteration (batch_idx) der Fehler wirkt
-    fc_layer: int          # FC-Schicht, in die h hineingeht: 1 = fc2, 2 = fc3
+    fc_layer: int          # FC-Schicht, in der das h hineingeht dessen Gradient verfälscht wird (also die nächste Schicht, die h als Eingang hat)
     sample_in_batch: int   # Position des Bilds im Batch
-    dim1: int              # Eingang der FC-Schicht (Index in in_features): fc2 0–299, fc3 0–99
+    dim1: int              # Gradient des h Wert des Neurons das getroffen werden soll (das in fc_layer hineingeht)
     bit_pos: int           # welches Bit kippt
 
 def fault_name(fault):

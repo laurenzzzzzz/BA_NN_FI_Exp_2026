@@ -296,7 +296,7 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_s
         elif fault_now and isinstance(fault, PostActivationFault):
             loss = inject_post_activation_fault(model, fault, images, labels)
 
-        # FI - Data Gradient Gradienten der Eingabedaten der Schichten: nach backward() der aktuellen Iteration, vor step()
+        # FI - Data Gradient: eigener Forward/Backward statt normalem; der Hook verfälscht dL/dh während backward(),
         elif fault_now and isinstance(fault, DataGradFault):
             loss = inject_data_grad_fault(model, fault, images, labels)
 

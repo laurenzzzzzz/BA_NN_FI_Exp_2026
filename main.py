@@ -370,7 +370,7 @@ MODELS = {
 }
 
 
-def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size):
+def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
     # Alles was vom Zufall abhängt wird hier angelegt immer selbe Reihenfolge
 
@@ -403,7 +403,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size):
                           )
 
     optimizer = torch.optim.SGD(model.parameters(),
-                                lr=1e-2, #Lernrate fest #Bzw. bei WSD die maximale Lernrate
+                                lr=learning_rate, #Lernrate fest #Bzw. bei WSD die maximale Lernrate
                                 #momentum=0.9
                                 # Ohne Momentum: Jeder Schritt hängt nur vom aktuellen Gradienten ab; gewicht = gewicht − lr × gradient
                                 # Mit Momentum: Gedächtnis über vorherige Gewichtsänderung v= 0.9 x v + gradient; gewicht = gewicht − lr × v
@@ -537,7 +537,7 @@ def plot_run(golden_path, fault_path, fault):
 
 
 
-def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size):
+def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
     folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}"
@@ -547,7 +547,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size):
     golden_path = folder / "golden.csv"
 
     if fault is None or not golden_path.exists():
-        rows = run_training(model_name, seed, None, epochs, lr_schedule, batch_size)
+        rows = run_training(model_name, seed, None, epochs, lr_schedule, batch_size, learning_rate)
         if golden_path.exists() and same_as_csv(rows, golden_path):
             print(f"Golden Run bitgleich reproduziert: {golden_path}")
         else:
@@ -558,7 +558,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size):
     # Fehlerlauf
     if fault is not None:
         fault_path = folder / f"{fault_name(fault)}.csv"
-        save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size), fault_path)
+        save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate), fault_path)
         plot_run(golden_path, fault_path, fault)
 
 
@@ -569,6 +569,7 @@ MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
 BATCH_SIZE = 128
+LEARNING_RATE = 1e-2
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run
@@ -589,4 +590,4 @@ fault = None # nur Golden Run
 #fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
 #fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
-run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE)
+run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)

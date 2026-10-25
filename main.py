@@ -74,7 +74,7 @@ class PreActivationFault:
     epoch: int             # in welcher Epoche
     iteration: int         # in welcher Iteration (batch_idx)
     fc_layer: int          # Schicht, deren Ausgabe verfälscht wird (0 = fc1, 1 = fc2, 2 = fc3)
-    sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch (0–63, im letzten Batch einer Epoche nur 0–31)
+    sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch bei batch_size= 64: (0–63, im letzten Batch einer Epoche nur 0–31)
     neuron: int            # welches Neuron der Schicht
     bit_pos: int           # welches Bit kippt
 @dataclass
@@ -303,7 +303,7 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_s
         
 
         else:
-            output = model(images)              # Forward: Batchsize, Ergebnisswerte Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
+            output = model(images)              # Forward: Batchsize, Ergebnisswerte; Liefert also für 64 Bilder jeweils 10 Ergebnisswerte[64, 10]
             loss = F.nll_loss(output, labels)   # wie falsch?, Loss berechnen mit negative Log-Likelihood, labels sind die richtigen Ziffern, output die Vorhersagen des Modells
             loss.backward()                     # Gradienten für alle Parameter
 
@@ -370,7 +370,7 @@ MODELS = {
 }
 
 
-def run_training(model_name, seed, fault, epochs, lr_schedule):
+def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size):
     #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
     # Alles was vom Zufall abhängt wird hier angelegt immer selbe Reihenfolge
 
@@ -381,8 +381,14 @@ def run_training(model_name, seed, fault, epochs, lr_schedule):
     ##Zufallsgenerator für Fehlerinjektion (noch ungenutzt später für evtl. zufällige Fehlerpositionen)
     fi_gen = torch.Generator().manual_seed(seed)
 
-    train_loader = DataLoader(train_set, batch_size=64, shuffle=True, generator=data_gen)
+    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, generator=data_gen)
     test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall
+
+    # Prüfen, ob es die FI-Epoche und -Iteration überhaupt gibt (sonst würde der Fehler still nie injiziert)
+    if fault is not None and not (1 <= fault.epoch <= epochs and 0 <= fault.iteration < len(train_loader)):
+        raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration} gibt es nicht: "
+                         f"Epochen 1–{epochs}, Iterationen 0–{len(train_loader) - 1} bei Batchgröße {batch_size}")
+
 
     # Modell
     model = MODELS[model_name]()
@@ -390,7 +396,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule):
     #FI objekt #https://colab.research.google.com/drive/1BMB4LbsTU_K_YXUFzRyfIynpGu5Yhr1Y#scrollTo=z9ZyhPGkP7b5
     ##The most important information here is the table listed under "Layer Info". This table provides the values that can be used in the next section to specify where an error can be injected into.
     pfi = fault_injection(model,
-                          64, # Batch Size
+                          batch_size, # Batch Size
                           input_shape=[1,28,28], #Eingabeschicht
                           layer_types=[torch.nn.Linear],
                           use_cuda=False,
@@ -531,17 +537,17 @@ def plot_run(golden_path, fault_path, fault):
 
 
 
-def run_experiment(model_name, seed, fault, epochs, lr_schedule):
+def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size):
     # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
-    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_lr-{lr_schedule}"
+    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}"
     folder.mkdir(parents=True, exist_ok=True)
 
     # Golden Run: automatisch wenn er fehlt bzw bewusst mit fault = None gestartet wird
     golden_path = folder / "golden.csv"
 
     if fault is None or not golden_path.exists():
-        rows = run_training(model_name, seed, None, epochs, lr_schedule)
+        rows = run_training(model_name, seed, None, epochs, lr_schedule, batch_size)
         if golden_path.exists() and same_as_csv(rows, golden_path):
             print(f"Golden Run bitgleich reproduziert: {golden_path}")
         else:
@@ -552,7 +558,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule):
     # Fehlerlauf
     if fault is not None:
         fault_path = folder / f"{fault_name(fault)}.csv"
-        save_rows(run_training(model_name, seed, fault, epochs, lr_schedule), fault_path)
+        save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size), fault_path)
         plot_run(golden_path, fault_path, fault)
 
 
@@ -562,6 +568,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule):
 MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
+BATCH_SIZE = 128
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run
@@ -582,4 +589,4 @@ fault = None # nur Golden Run
 #fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
 #fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
-run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE)
+run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE)

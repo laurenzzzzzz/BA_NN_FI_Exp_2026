@@ -569,7 +569,7 @@ MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
 BATCH_SIZE = 64
-LEARNING_RATE = 1e-2
+LEARNING_RATE = 1e-2 #Maximale Lernrate bei WSD, sonst konstante Lernrate
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run

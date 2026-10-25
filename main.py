@@ -135,7 +135,7 @@ def fault_name(fault):
 
 
 
-
+# Fehlermodell
 def flip_bit(x, bit):
     #Kippt Bit "bit" in jedem Wert von x (float32). Gibt eine Kopie zurück, x bleibt unverändert
     y = x.detach().clone() #Lösen Wert aus Gradientenberechnung, Kopie erstellen, damit x unverändert bleibt
@@ -143,7 +143,7 @@ def flip_bit(x, bit):
     bits ^= 1 << bit # Bit kippen mittels XOR; ändert auch y, da bits und y denselben Speicher teilen
     return y
 
-
+# Fehlerort
 def inject_weight_fault(model, pfi, fault):
     layers = [m for m in model.modules() if isinstance(m, nn.Linear)]  # gleiche Reihenfolge wie PyTorchFI
     w = layers[fault.fc_layer].weight
@@ -563,12 +563,12 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
 
 
 # =============================================================================
-# Lauf festlegen und starten
+# Modell u Lauf festlegen und starten
 # =============================================================================
 MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
-BATCH_SIZE = 128
+BATCH_SIZE = 64
 LEARNING_RATE = 1e-2
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
@@ -588,6 +588,6 @@ fault = None # nur Golden Run
 
 #fault = WeightGradFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) 
 #fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
-#fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
+fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
 
 run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)

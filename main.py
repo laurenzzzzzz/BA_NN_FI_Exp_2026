@@ -17,7 +17,6 @@ import matplotlib
 matplotlib.use("Agg") # Nur Datei generieren, keine GUI
 import matplotlib.pyplot as plt
 
-import filecmp
 
 from dataclasses import dataclass
 
@@ -449,6 +448,23 @@ def read_rows(path):
                 accs[int(r["epoch"])] = float(r["test_acc"])
     return losses, epochs, accs
 
+def same_as_csv(rows, path):
+    # True, wenn rows genau das enthält, was in der CSV steht (so wie save_rows es schreiben würde)
+    with open(path, newline="") as f:
+        old = list(csv.DictReader(f))
+    new = []
+    for r in rows:
+        zeile = {}
+        for k, v in r.items():
+            if v is None:
+                zeile[k] = ""
+            else:
+                zeile[k] = str(v)
+        new.append(zeile)
+    return new == old
+
+
+
 def plot_run(golden_path, fault_path, fault):
     # Vergleicht Fehlerlauf mit Golden Run und speichert Diagramm als PNG
     g_loss, g_epochs, g_acc = read_rows(golden_path)
@@ -516,20 +532,17 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule):
     folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_{lr_schedule}"
     folder.mkdir(parents=True, exist_ok=True)
 
+    # Golden Run: automatisch wenn er fehlt bzw bewusst mit fault = None gestartet wird
     golden_path = folder / "golden.csv"
 
-    # Golden Run: automatisch wenn er fehlt oder bewusst mit fault = None gestartet wird
     if fault is None or not golden_path.exists():
-        new_path = folder / "golden_neu.csv"
-        save_rows(run_training(model_name, seed, None, epochs, lr_schedule), new_path)
-
-        if golden_path.exists() and filecmp.cmp(new_path, golden_path, shallow=False):
-            print("Golden Run bitgleich reproduziert")
-            new_path.unlink()               # neue Datei löschen, alte bleibt
+        rows = run_training(model_name, seed, None, epochs, lr_schedule)
+        if golden_path.exists() and same_as_csv(rows, golden_path):
+            print(f"Golden Run bitgleich reproduziert: {golden_path}")
         else:
             if golden_path.exists():
                 print("WARNUNG: neuer Golden Run weicht vom alten ab, alte Fehlerläufe in diesem Ordner passen nicht mehr dazu")
-            new_path.replace(golden_path)   # neuen Golden Run als golden.csv übernehmen
+            save_rows(rows, golden_path)
 
     # Fehlerlauf
     if fault is not None:
@@ -544,7 +557,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule):
 MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
-LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
+LR_SCHEDULE = "constant"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run
 #fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse

@@ -17,6 +17,7 @@ import matplotlib
 matplotlib.use("Agg") # Nur Datei generieren, keine GUI
 import matplotlib.pyplot as plt
 
+import filecmp
 
 from dataclasses import dataclass
 
@@ -489,11 +490,22 @@ def run_experiment(model_name, seed, fault, epochs):
     folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}"
     folder.mkdir(parents=True, exist_ok=True)
 
-    # Golden Run automatisch ausführen, falls es für diesen Ordner noch keinen gibt
     golden_path = folder / "golden.csv"
-    if not golden_path.exists():
-        print(f"Kein Golden Run in {folder}, wird zuerst ausgeführt")
-        save_rows(run_training(model_name, seed, None, epochs), golden_path)
+
+    # Golden Run: automatisch wenn er fehlt oder bewusst mit fault = None gestartet wird
+    if fault is None or not golden_path.exists():
+        new_path = folder / "golden_neu.csv"
+        save_rows(run_training(model_name, seed, None, epochs), new_path)
+
+        if golden_path.exists() and filecmp.cmp(new_path, golden_path, shallow=False):
+            print("Golden Run bitgleich reproduziert")
+            new_path.unlink()               # neue Datei löschen, alte bleibt
+        else:
+            if golden_path.exists():
+                print("WARNUNG: neuer Golden Run weicht vom alten ab, alte Fehlerläufe in diesem Ordner passen nicht mehr dazu")
+            new_path.replace(golden_path)   # neuen Golden Run als golden.csv übernehmen
+
+
 
     # Fehlerlauf
     if fault is not None:

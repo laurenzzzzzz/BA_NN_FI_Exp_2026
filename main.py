@@ -529,7 +529,7 @@ def plot_run(golden_path, fault_path, fault):
 def run_experiment(model_name, seed, fault, epochs, lr_schedule):
     # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
-    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_{lr_schedule}"
+    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_lr-{lr_schedule}"
     folder.mkdir(parents=True, exist_ok=True)
 
     # Golden Run: automatisch wenn er fehlt bzw bewusst mit fault = None gestartet wird
@@ -557,7 +557,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule):
 MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
-LR_SCHEDULE = "constant"   # "constant" oder "wsd"
+LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run
 #fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse

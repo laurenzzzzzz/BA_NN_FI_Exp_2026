@@ -319,7 +319,7 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_s
         lr_now = optimizer.param_groups[0]["lr"]   # Lernrate dieser Iteration (für die Ausgabe)
         optimizer.step()                    # Gewichte anpassen
         if lr_scheduler is not None:
-            lr_scheduler.step() 
+            lr_scheduler.step() #Iterationszähler für Lernratenplan erhöhen u. ggf. Lernrate anpassen und in Optimizer eintragen
 
 
         saved_losses.append(loss.item())
@@ -407,8 +407,13 @@ def run_training(model_name, seed, fault, epochs, lr_schedule):
     lr_scheduler = None
     if lr_schedule == "wsd":
         total_steps = epochs * len(train_loader)   # Iterationen über alle Epochen
-        lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: wsd_factor(step, total_steps)) #LambdaLR setzt die Lernrate auf lr × wsd_factor(step)
-
+        # LambdaLR ruft die übergebene Funktion pro Iteration mit genau einem Argument auf: Zählerstand (step) -> Trainingsiteration
+        # wsd_factor braucht aber zwei Argumente (step, total_steps)
+        # lambda step: wsd_factor(step, total_steps) ist eine temporäre Funktion mit einem Parameter
+        # die total_steps festhält und den Aufruf an wsd_factor weitergibt.
+        # LambdaLR setzt die Lernrate dann auf lr × wsd_factor(step).
+        lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: wsd_factor(step, total_steps))
+            #Pytorch bringt unter torch.optim.lr_scheduler auch andere Scheduler
 
 
     rows = []

@@ -614,6 +614,9 @@ FAULTS = [
     DataGradFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=30),
     WeightFault(epoch=5, iteration=700, fc_layer=1, k=3, dim1=0, bit_pos=22),
     BiasFault(epoch=1, iteration=100, fc_layer=0, neuron=3, bit_pos=26),
+    PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=28),   # Kollaps
+    PostActivationFault(epoch=5, iteration=600, fc_layer=0, sample_in_batch=46, neuron=231, bit_pos=27),  # dauerhaft schlechter
+    PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=27),   # zum Vergleich: erholt sich
 ]
 
 

@@ -605,7 +605,7 @@ if __name__ == "__main__":
     golden_path = folder / "golden.csv"
 
     if not golden_path.exists():
-        run_experiment(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+        save_rows(run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE), golden_path)
 
     # Fehlerläufe parallel, jeder in einem eigenen Prozess
     with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:

@@ -1,6 +1,9 @@
 #source .venv/bin/activate
 import torch
 
+torch.set_num_threads(1)   # 1 Thread pro Skript
+from concurrent.futures import ProcessPoolExecutor
+
 from torch.utils.data import DataLoader
 from torchvision import transforms, datasets
 
@@ -535,12 +538,14 @@ def plot_run(golden_path, fault_path, fault):
 
 
 
-
+def result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_rate):
+    # Ein Ordner je Einstellung; darin der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden
+    return Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}{learning_rate}"
 
 def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
-    folder = Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}"
+    folder = result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_rate)
     folder.mkdir(parents=True, exist_ok=True)
 
     # Golden Run: automatisch wenn er fehlt bzw bewusst mit fault = None gestartet wird
@@ -565,6 +570,8 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
 # =============================================================================
 # Modell u Lauf festlegen und starten
 # =============================================================================
+ANZAHL_PROZESSE = 6 #Anzahl Performence Kerne unter macOS sysctl -n hw.perflevel0.physicalcpu
+
 MODEL_NAME = "lenet300100"
 SEED = 5
 ANZAHL_EPOCHS = 5
@@ -609,6 +616,17 @@ FAULTS = [
     BiasFault(epoch=1, iteration=100, fc_layer=0, neuron=3, bit_pos=26),
 ]
 
-for fault in FAULTS:
-    print(f"\n=== {fault_name(fault)} ===")
+
+def run_script(fault):
     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+
+if __name__ == "__main__":
+    # Golden Run nur, wenn es ihn für diese Einstellungen noch nicht gibt
+    golden_path = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE) / "golden.csv"
+
+    if not golden_path.exists():
+        run_experiment(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+
+    # Fehlerläufe parallel, jeder in einem eigenen Prozess
+    with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:
+        list(pool.map(run_script, FAULTS))

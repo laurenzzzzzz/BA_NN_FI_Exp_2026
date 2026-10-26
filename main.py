@@ -463,20 +463,6 @@ def read_rows(path):
                 accs[int(r["epoch"])] = float(r["test_acc"])
     return losses, epochs, accs
 
-def same_as_csv(rows, path):
-    # True, wenn rows genau das enthält, was in der CSV steht (so wie save_rows es schreiben würde)
-    with open(path, newline="") as f:
-        old = list(csv.DictReader(f))
-    new = []
-    for r in rows:
-        zeile = {}
-        for k, v in r.items():
-            if v is None:
-                zeile[k] = ""
-            else:
-                zeile[k] = str(v)
-        new.append(zeile)
-    return new == old
 
 
 
@@ -544,23 +530,10 @@ def result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_ra
     return Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}{learning_rate}"
 
 def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
-    # Ein Ordner je Modell, Seed und Epochenzahl, z. B. ergebnisse/lenet300100_seed5_epochs3/
+    # Ein Ordner je Modell, Seed, Epochen, Lernratenplan, Batchgröße und Lernrate, ....
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
     folder = result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_rate)
-    folder.mkdir(parents=True, exist_ok=True)
-
-    # Golden Run: automatisch wenn er fehlt bzw bewusst mit fault = None gestartet wird
     golden_path = folder / "golden.csv"
-
-    if fault is None or not golden_path.exists():
-        rows = run_training(model_name, seed, None, epochs, lr_schedule, batch_size, learning_rate)
-        if golden_path.exists() and same_as_csv(rows, golden_path):
-            print(f"Golden Run bitgleich reproduziert: {golden_path}")
-        else:
-            if golden_path.exists():
-                print("WARNUNG: neuer Golden Run weicht vom alten ab, alte Fehlerläufe in diesem Ordner passen nicht mehr dazu")
-            save_rows(rows, golden_path)
-
     # Fehlerlauf
     if fault is not None:
         fault_path = folder / f"{fault_name(fault)}.csv"
@@ -625,8 +598,11 @@ def run_script(fault):
     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
 
 if __name__ == "__main__":
+    
+    folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+    folder.mkdir(parents=True, exist_ok=True)
     # Golden Run nur, wenn es ihn für diese Einstellungen noch nicht gibt
-    golden_path = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE) / "golden.csv"
+    golden_path = folder / "golden.csv"
 
     if not golden_path.exists():
         run_experiment(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)

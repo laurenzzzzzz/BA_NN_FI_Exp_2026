@@ -162,6 +162,22 @@ def inject_weight_fault(model, pfi, fault):
     print(f"Injektion: fc Layer {fault.fc_layer}, Gewicht [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: "
           f"{before:.6f} -> {w[fault.k, fault.dim1].item():.6e}")
 
+def inject_bias_fault(model, fault):
+    # Bias direkt im Trainingsmodell verfälschen (reines PyTorch, PyTorchFI kann nur Gewichte)
+    layers = []
+    for m in model.modules(): # alle Bausteine des Modells durchgehen
+        if isinstance(m, nn.Linear):   # nur Linear-Schichten behalten
+            layers.append(m)
+    b = layers[fault.fc_layer].bias # Bias-Vektor der Schich
+    before = b[fault.neuron].item()
+
+    with torch.no_grad(): # Parameter direkt ändern ohne PyTorch als Rechenschritt mitschreibt
+        b[fault.neuron] = flip_bit(b[fault.neuron], fault.bit_pos)
+
+    print(f"Injektion Bias: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
+          f"{before:.6f} -> {b[fault.neuron].item():.6e}")
+
+
 def inject_pre_activation_fault(model, pfi, fault, images, labels):
     # Forward- und Backward-Pass mit Fehler in Netzeingabe, ersetzt den normalen Forward/Backward
 
@@ -217,20 +233,6 @@ def inject_post_activation_fault(model, fault, images, labels):
     return loss
 
 
-def inject_bias_fault(model, fault):
-    # Bias direkt im Trainingsmodell verfälschen (reines PyTorch, PyTorchFI kann nur Gewichte)
-    layers = []
-    for m in model.modules(): # alle Bausteine des Modells durchgehen
-        if isinstance(m, nn.Linear):   # nur Linear-Schichten behalten
-            layers.append(m)
-    b = layers[fault.fc_layer].bias # Bias-Vektor der Schich
-    before = b[fault.neuron].item()
-
-    with torch.no_grad(): # Parameter direkt ändern ohne PyTorch als Rechenschritt mitschreibt
-        b[fault.neuron] = flip_bit(b[fault.neuron], fault.bit_pos)
-
-    print(f"Injektion Bias: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
-          f"{before:.6f} -> {b[fault.neuron].item():.6e}")
 
 def inject_weight_grad_fault(model, fault):
     layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
@@ -443,7 +445,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
 
     return rows
 
-
+######
 def save_rows(rows, path):
     # Ergebnisse in csv Datei speichern
     with open(path, "w", newline="") as f:
@@ -518,7 +520,7 @@ def plot_run(golden_path, fault_path, fault):
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
     print(f"Gespeichert: {out}")
-
+#######
 
 
 

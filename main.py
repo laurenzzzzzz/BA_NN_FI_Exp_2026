@@ -600,7 +600,6 @@ def run_script(fault):
     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
 
 if __name__ == "__main__":
-    
     folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
     folder.mkdir(parents=True, exist_ok=True)
     # Golden Run nur, wenn es ihn für diese Einstellungen noch nicht gibt

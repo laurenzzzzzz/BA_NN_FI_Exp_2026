@@ -9,6 +9,7 @@ dist/
 .venv/
 venv/
 env/
+.venv-torch2.8
 
 # --- Datensätze (werden automatisch heruntergeladen) ---
 data/

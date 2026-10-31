@@ -626,7 +626,8 @@ def plot_run(golden_path, fault_path, fault):
         acc_f = f"Abbruch bei Iteration {len(f_loss) - 1}"  # letzte Zeile ist die mit nan/inf
     ax1.set_title(f"{fault_name(fault)} | Acc Golden {acc_g} | Fehler {acc_f}")
 
-    out = Path(fault_path).with_suffix(".png")  # gleicher Name wie die CSV
+    #out = Path(fault_path).with_suffix(".png")  # gleicher Name wie die CSV
+    out = Path(fault_path).parent / f"{fault_name(fault)}.png" 
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
     print(f"Gespeichert: {out}")
@@ -645,12 +646,13 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
     # Ein Ordner je Modell, Seed, Epochen, Lernratenplan, Batchgröße und Lernrate, ....
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
     folder = result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_rate)
-    golden_path = folder / "golden.csv"
+    golden_path = folder / "golden_modelleval.csv"
     # Fehlerlauf
     if fault is not None:
-        fault_path = folder / f"{fault_name(fault)}.csv"
+        name = fault_name(fault)
+        fault_path = folder / f"{name}_modelleval.csv"
         save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate), fault_path)
-        save_injection_log(fault_path.with_name(fault_path.stem + "_injektionen.csv"))
+        save_injection_log(folder / f"{name}_injektionen.csv")
         plot_run(golden_path, fault_path, fault)
 
 
@@ -717,7 +719,7 @@ if __name__ == "__main__":
     folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
     folder.mkdir(parents=True, exist_ok=True)
     # Golden Run nur, wenn es ihn für diese Einstellungen noch nicht gibt
-    golden_path = folder / "golden.csv"
+    golden_path = folder / "golden_modelleval.csv"
 
     if not golden_path.exists():
         save_rows(run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE), golden_path)

@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from pytorchfi.core import fault_injection
 
 import math
-import csv, os
+import csv, os, struct
 from pathlib import Path
 
 import matplotlib
@@ -53,8 +53,17 @@ class LeNet300100(nn.Module):
 
 #Eine FC-Schicht (nn.Linear) ist die Gewichtsmatrix zwischen zwei Neuronenschichten
 
+#Dataclasses für die versch. Fehlerarten
+
+##Basis-Klasse für die Fehlerarten
+@dataclass(kw_only=True)
+class FaultBase:
+    timing: str = "transient"   # "transient", "permanent" oder "intermittent" # STANDARTWERT BEI NICHTANGABE: TRANSIENT
+    mode: str = "flip"          # "flip", "stuck0" oder "stuck1" # STANDARTWERT BEI NICHTANGABE: FLIP
+    prob: float = 1.0           # nur bei "intermittent": Wahrscheinlichkeit je Trainingsschritt nach dem ersten
+
 @dataclass
-class WeightFault:
+class WeightFault(FaultBase):
     epoch: int       # in welcher Epoche
     iteration: int   # in welcher Iteration (batch_idx)
     fc_layer: int       # PyTorch-Layer-Nummer (0 = fc1, 1 = fc2, 2 = fc3)
@@ -65,7 +74,7 @@ class WeightFault:
     #Gewichtsmatrix hat Form [Neuronen, Eingänge] also [k, dim1]
 
 @dataclass
-class BiasFault:
+class BiasFault(FaultBase):
     epoch: int       # in welcher Epoche
     iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
     fc_layer: int    # Schicht
@@ -73,7 +82,7 @@ class BiasFault:
     bit_pos: int     # welches Bit kippt
 
 @dataclass
-class PreActivationFault:
+class PreActivationFault(FaultBase):
     # verfälscht die Ausgabe eines Wertes für eine Sample eines Neurons einer Linear-Schicht VOR Aktivierung (Prä-Aktivierung)
     epoch: int             # in welcher Epoche
     iteration: int         # in welcher Iteration (batch_idx)
@@ -82,7 +91,7 @@ class PreActivationFault:
     neuron: int            # welches Neuron (hinter Ausgang der FCSchicht),
     bit_pos: int           # welches Bit kippt
 @dataclass
-class PostActivationFault:
+class PostActivationFault(FaultBase):
     epoch: int             # in welcher Epoche
     iteration: int         # in welcher Iteration (batch_idx) der Fehler wirkt
     fc_layer: int          # FC-Schicht, nach deren Aktivierung h verfälscht wird (auf Grafik h nach Aktivierung)
@@ -92,7 +101,7 @@ class PostActivationFault:
 
 #Gradientenfehler entsteht erst nach der Loss-Berechnung, sichtbar wird  also erst im Loss der nächsten Iteration
 @dataclass
-class WeightGradFault:
+class WeightGradFault(FaultBase):
     epoch: int       # in welcher Epoche
     iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
     fc_layer: int    # FC Schicht
@@ -100,14 +109,14 @@ class WeightGradFault:
     dim1: int        # Sender Neuron (vor Eingang in FC Schicht) (Spalte der Gewichtsmatrix)
     bit_pos: int     # welches Bit kippt
 @dataclass
-class BiasGradFault:
+class BiasGradFault(FaultBase):
     epoch: int       # in welcher Epoche
     iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
     fc_layer: int    # FC-Schicht 
     neuron: int      # Neuron hinter Ausgang der FC-Schicht = Index in bias.grad (out_features)
     bit_pos: int     # welches Bit kippt
 @dataclass
-class DataGradFault:
+class DataGradFault(FaultBase):
     epoch: int             # in welcher Epoche
     iteration: int         # in welcher Iteration (batch_idx) der Fehler wirkt
     fc_layer: int          # FC-Schicht, in der das h hineingeht dessen Gradient verfälscht wird (also die nächste Schicht, die h als Eingang hat)
@@ -115,7 +124,7 @@ class DataGradFault:
     dim1: int              # Neurons dessen Gradient des h Wert werden soll (das vor fc_layer liegt)
     bit_pos: int           # welches Bit kippt
 
-def fault_name(fault):
+def fault_name_base(fault):
     # Dateiname für die Ergebnisse
     if fault is None:
         return "golden"
@@ -134,18 +143,51 @@ def fault_name(fault):
     if isinstance(fault, DataGradFault):
         return f"dgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_d{fault.dim1}_b{fault.bit_pos}"
     
+def fault_name(fault):
+    if fault is None:
+        return "golden"
+    suffix = ""
+    if fault.timing != "transient" or fault.mode != "flip":
+        suffix = f"_{fault.timing}{fault.prob if fault.timing == 'intermittent' else ''}_{fault.mode}"
+    return fault_name_base(fault) + suffix
 
+# Protokoll der Injektionen des aktuellen Laufs (jeder Prozess hat seine eigene Liste)
+INJECTION_LOG = []
+CURRENT_STEP = {"epoch": 0, "iteration": 0}   # wird in train_one_epoch je Iteration gesetzt
 
+def float_bits(v):
+    # FP32-Bitmuster eines Werts als 32 Zeichen 0/1
+    # wandelt Fließkommazahl (v) in ihre exakte 32-Bit-Binärdarstellung (IEEE 754) um und gibt diese als Text-String
+    return f"{struct.unpack('<I', struct.pack('<f', v))[0]:032b}"
 
+def log_injection(ort, index, fault, before, after):
+    INJECTION_LOG.append({
+        "epoch": CURRENT_STEP["epoch"], "iteration": CURRENT_STEP["iteration"],
+        "ort": ort, "index": index, "bit": fault.bit_pos, "mode": fault.mode,
+        "vorher": repr(before), "nachher": repr(after),
+        "vorher_bits": float_bits(before), "nachher_bits": float_bits(after),
+    })
 
+def save_injection_log(path):
+    fields = ["epoch", "iteration", "ort", "index", "bit", "mode", "vorher", "nachher", "vorher_bits", "nachher_bits"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(INJECTION_LOG)
+############
 
 # Fehlermodell
-def flip_bit(x, bit):
-    #Kippt Bit "bit" in jedem Wert von x (float32). Gibt eine Kopie zurück, x bleibt unverändert
+def apply_fault(x, bit, mode):
     y = x.detach().clone() #Lösen Wert aus Gradientenberechnung, Kopie erstellen, damit x unverändert bleibt
     bits = y.view(torch.int32) # Wert y als Ganzzahl interpretieren, da Bitoperationen auf Ganzzahlen durchgeführt werden müssen in pytorch
-    bits ^= 1 << bit # Bit kippen mittels XOR; ändert auch y, da bits und y denselben Speicher teilen
+    if mode == "flip":
+        bits ^= 1 << bit     # Bit kippen mittels XOR; ändert auch y, da bits und y denselben Speicher teilen
+    elif mode == "stuck1":
+        bits |= 1 << bit        # Bit auf 1 setzen
+    elif mode == "stuck0":
+        bits &= ~(1 << bit)   # Bit auf 0 setzen
     return y
+
 
 # Fehlerort
 def inject_weight_fault(model, pfi, fault):
@@ -155,12 +197,14 @@ def inject_weight_fault(model, pfi, fault):
 
     corrupt = pfi.declare_weight_fi(
         layer_num=[fault.fc_layer], k=[fault.k], dim1=[fault.dim1], dim2=[None], dim3=[None],
-        function=lambda weight, idx: flip_bit(weight[idx], fault.bit_pos).item(), # Lamba ist wie def Funktion Eingabe: (weigt, idx) -> Rückgabe: flip_bit(weight[idx], fault.bit_pos).item()
+        function=lambda weight, idx: apply_fault(weight[idx], fault.bit_pos, fault.mode).item(), # Lamba ist wie def Funktion Eingabe: (weigt, idx) -> Rückgabe: apply_fault(weight[idx], fault.bit_pos, fault.mode).item()
     )
     model.load_state_dict(corrupt.state_dict())
 
     print(f"Injektion: fc Layer {fault.fc_layer}, Gewicht [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: "
           f"{before:.6f} -> {w[fault.k, fault.dim1].item():.6e}")
+
+    log_injection("Gewicht", f"{fault.k},{fault.dim1}", fault, before, w[fault.k, fault.dim1].item())
 
 def inject_bias_fault(model, fault):
     # Bias direkt im Trainingsmodell verfälschen (reines PyTorch, PyTorchFI kann nur Gewichte)
@@ -172,11 +216,11 @@ def inject_bias_fault(model, fault):
     before = b[fault.neuron].item()
 
     with torch.no_grad(): # Parameter direkt ändern ohne PyTorch als Rechenschritt mitschreibt
-        b[fault.neuron] = flip_bit(b[fault.neuron], fault.bit_pos)
+        b[fault.neuron] = apply_fault(b[fault.neuron], fault.bit_pos, fault.mode)
 
     print(f"Injektion Bias: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
           f"{before:.6f} -> {b[fault.neuron].item():.6e}")
-
+    log_injection("Bias", f"{fault.neuron}", fault, before, b[fault.neuron].item())
 
 def inject_pre_activation_fault(model, pfi, fault, images, labels):
     # Forward- und Backward-Pass mit Fehler in Netzeingabe, ersetzt den normalen Forward/Backward
@@ -188,12 +232,13 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
         # von PyTorchFI an jede Linear-Schicht der Kopie gehängt, von PyTorch im Forward-Pass nach jeder Linear-Schicht aufgerufen
         if pfi.get_current_layer() == fault.fc_layer:     # nur in der gewünschten Schicht
             before = output[fault.sample_in_batch, fault.neuron] # Lesen Wert Neuron für Sample im Batch vor Aktivierung
-            after = flip_bit(before, fault.bit_pos) # Kippen des Bit in diesem Wert
+            after = apply_fault(before, fault.bit_pos, fault.mode) # Anwenden des Fehlers auf diesen Wert
 
             corrupted = output.detach().clone() # Kopie der Ausgabe der gesamten Schicht
             corrupted[fault.sample_in_batch, fault.neuron] = after   # gekippten Wert eintragen
             print(f"Injektion Prä-Aktivierung: fc Layer {fault.fc_layer}, Batch Sample {fault.sample_in_batch}, "
                   f"Neuron {fault.neuron}, Bit {fault.bit_pos}: {before.item():.6f} -> {after.item():.6e}")
+            log_injection("Prä-Aktivierung", f"{fault.sample_in_batch},{fault.neuron}", fault, before.item(), after.item())
             pfi.updateLayer()
             return output - output.detach() + corrupted # Ausgabe der Schicht im Forward-Pass wird durch die Kopie ersetzt, die den Fehler enthält
         pfi.updateLayer() # Schichtzähler weiter, auch wenn nichts verfälscht wurde
@@ -220,7 +265,8 @@ def inject_post_activation_fault(model, fault, images, labels):
         h = inputs[0]
         corrupted = h.detach().clone()
         before = corrupted[fault.sample_in_batch, fault.neuron].item()
-        corrupted[fault.sample_in_batch, fault.neuron] = flip_bit(corrupted[fault.sample_in_batch, fault.neuron], fault.bit_pos)
+        corrupted[fault.sample_in_batch, fault.neuron] = apply_fault(corrupted[fault.sample_in_batch, fault.neuron], fault.bit_pos, fault.mode)
+        log_injection("Post-Aktivierung", f"{fault.sample_in_batch},{fault.neuron}", fault, before, corrupted[fault.sample_in_batch, fault.neuron].item())
         print(f"Injektion Post-Aktivierung: fc Layer {fault.fc_layer}, Sample {fault.sample_in_batch}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {corrupted[fault.sample_in_batch, fault.neuron].item():.6e}")
         return (h - h.detach() + corrupted,)   # Wert = verfälscht, Gradient fließt unverändert zu h zurück
 
@@ -238,15 +284,17 @@ def inject_weight_grad_fault(model, fault):
     layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
     grad = layers[fault.fc_layer].weight.grad # Gewichtsgradient dL/dW von backward() gerade berechnet
     before = grad[fault.k, fault.dim1].item()
-    grad[fault.k, fault.dim1] = flip_bit(grad[fault.k, fault.dim1], fault.bit_pos)
+    grad[fault.k, fault.dim1] = apply_fault(grad[fault.k, fault.dim1], fault.bit_pos, fault.mode)
     print(f"Injektion Gewichtsgradient: fc Layer {fault.fc_layer}, Gradient [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.k, fault.dim1].item():.6e}")
+    log_injection("Gewichtsgradient", f"{fault.k},{fault.dim1}", fault, before, grad[fault.k, fault.dim1].item())
 
 def inject_bias_grad_fault(model, fault):
     layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
     grad = layers[fault.fc_layer].bias.grad # Bias-Gradient dL/db von backward() gerade berechnet
     before = grad[fault.neuron].item()
-    grad[fault.neuron] = flip_bit(grad[fault.neuron], fault.bit_pos)
+    grad[fault.neuron] = apply_fault(grad[fault.neuron], fault.bit_pos, fault.mode)
     print(f"Injektion Bias-Gradient: fc Layer {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.neuron].item():.6e}")
+    log_injection("Bias-Gradient", f"{fault.neuron}", fault, before, grad[fault.neuron].item())
 
 def inject_data_grad_fault(model, fault, images, labels):
     layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
@@ -255,8 +303,10 @@ def inject_data_grad_fault(model, fault, images, labels):
         # grad_input[0] = dL/dh, Gradient der Daten, die in diese FC-Schicht hineingehen, Form [Batch, in_features]
         g = grad_input[0].clone()
         before = g[fault.sample_in_batch, fault.dim1].item()
-        g[fault.sample_in_batch, fault.dim1] = flip_bit(g[fault.sample_in_batch, fault.dim1], fault.bit_pos)
+        g[fault.sample_in_batch, fault.dim1] = apply_fault(g[fault.sample_in_batch, fault.dim1], fault.bit_pos, fault.mode)
         print(f"Injektion Data Gradient: fc Layer {fault.fc_layer}, Sample {fault.sample_in_batch}, Eingang {fault.dim1}, Bit {fault.bit_pos}: {before:.6e} -> {g[fault.sample_in_batch, fault.dim1].item():.6e}")
+        log_injection("Data Gradient", f"{fault.sample_in_batch},{fault.dim1}", fault, before, g[fault.sample_in_batch, fault.dim1].item())
+        
         return (g,) #g, Tupel mit einem Element: Tensor g #ersetzt grad_input, wird so an die vorherige Schicht weitergereicht
 
     handle = layers[fault.fc_layer].register_full_backward_hook(hook)
@@ -266,7 +316,21 @@ def inject_data_grad_fault(model, fault, images, labels):
     handle.remove()
     return loss
 
-
+# Entscheidet ob Fehler in dieser Epoche u Iteration injiziert, abhängig von Fehlerart (transient, permanent, intermittent)
+def fault_active(fault, epoch, batch_idx, iters_per_epoch, fi_gen):
+    if fault is None:
+        return False
+    step = (epoch - 1) * iters_per_epoch + batch_idx # Trainingsschritt fortlaufend
+    start = (fault.epoch - 1) * iters_per_epoch + fault.iteration
+    if step < start:
+        return False
+    if step == start:
+        return True # im ersten Schritt wirkt Fehler immer
+    if fault.timing == "transient":
+        return False
+    if fault.timing == "permanent":
+        return True
+    return torch.rand(1, generator=fi_gen).item() < fault.prob   # intermittent
 
 # WSD = Warmup, Stable, Decay, Lernratenplan: linearer Anstieg in Warmup-Phase, dann konstante Lernrate, dann lineares Abfallen in Decay-Phase
 def wsd_factor(step, total_steps, warmup=0.05, decay=0.10): #5% Warmup, 10% Decay
@@ -280,13 +344,19 @@ def wsd_factor(step, total_steps, warmup=0.05, decay=0.10): #5% Warmup, 10% Deca
         return 1.0                                # Stable: volle Lernrate
     return (total_steps - step) / decay_steps     # Decay: linear von 1 Richtung 0
 
-def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_scheduler=None):
+def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_scheduler=None, fi_gen=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
     model.train() # Trainingsmodus aktivieren 
     saved_losses = []
     for batch_idx, (images, labels) in enumerate(train_loader):
         optimizer.zero_grad()               # alte Gradienten Buffer leeren
-        fault_now = fault is not None and epoch == fault.epoch and batch_idx == fault.iteration # True, wenn in dieser Epoche und Iteration ein Fehler injiziert werden soll
+        CURRENT_STEP["epoch"], CURRENT_STEP["iteration"] = epoch, batch_idx   # für das Injektionsprotokoll
+
+        fault_now = fault_active(fault, epoch, batch_idx, len(train_loader), fi_gen) # True, wenn in dieser Epoche und Iteration ein Fehler injiziert werden soll
+        # "Defekte Stelle" im Batch: Ist der Batch kleiner, liegt dort kein Bild -> in diesem Schritt kein Fehler
+        if fault_now and hasattr(fault, "sample_in_batch") and fault.sample_in_batch >= images.shape[0]:
+            fault_now = False
+
 
         #FI - Gewichte/Bias: vor dem Forward-Pass dieser Iteration (= nach step() der vorherigen)
         if fault_now and isinstance(fault, WeightFault):
@@ -324,6 +394,14 @@ def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_s
 
         lr_now = optimizer.param_groups[0]["lr"]   # Lernrate dieser Iteration (für die Ausgabe)
         optimizer.step()                    # Gewichte anpassen
+
+        # Defekte Speicherzelle: auch der vom Update geschriebene Wert kann das festgehaltene Bit nicht ändern, deshalb wird es nach dem Update hier nochmal "gestuckt"
+        if fault_now and fault.mode in ("stuck0", "stuck1") and isinstance(fault, WeightFault):
+            inject_weight_fault(model, pfi, fault)
+        if fault_now and fault.mode in ("stuck0", "stuck1") and isinstance(fault, BiasFault):
+            inject_bias_fault(model, fault)
+
+
         if lr_scheduler is not None:
             lr_scheduler.step() #Iterationszähler für Lernratenplan erhöhen u. ggf. Lernrate anpassen und in Optimizer eintragen
 
@@ -378,23 +456,55 @@ MODELS = {
 
 def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
+    
+    INJECTION_LOG.clear()   # Protokoll für diesen Lauf leeren
+    
     # Alles was vom Zufall abhängt wird hier angelegt immer selbe Reihenfolge
 
     ##Globaler Zufallsgenerator PyTorch: Startgewichte, Probedurchlauf von PyTorchFI,..
     torch.manual_seed(seed)
     ##Zufallsgenerator für DataLoader
     data_gen = torch.Generator().manual_seed(seed)
-    ##Zufallsgenerator für Fehlerinjektion (noch ungenutzt später für evtl. zufällige Fehlerpositionen)
+    ##Zufallsgenerator für Fehlerinjektion
     fi_gen = torch.Generator().manual_seed(seed)
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, generator=data_gen)
     test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall
 
-    # Prüfen, ob es die FI-Epoche und -Iteration überhaupt gibt (sonst würde der Fehler still nie injiziert)
-    if fault is not None and not (1 <= fault.epoch <= epochs and 0 <= fault.iteration < len(train_loader)):
-        raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration} gibt es nicht: "
-                         f"Epochen 1–{epochs}, Iterationen 0–{len(train_loader) - 1} bei Batchgröße {batch_size}")
+    #Gültigkeitsprüfung des gewünschten Fehlers, nur bei Fehlerlauf, nicht bei Golden Run
+    if fault is not None:
+        # 1. Prüfen ob Epoche und Iteration im gültigen Bereich 
+        if not (1 <= fault.epoch <= epochs and 0 <= fault.iteration < len(train_loader)):
+            raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration} gibt es nicht: "
+                            f"Epochen 1–{epochs}, Iterationen 0–{len(train_loader) - 1} bei Batchgröße {batch_size}")
 
+        # Zeitverhalten und Fehlermodell validieren
+        if fault.timing not in ("transient", "permanent", "intermittent") or fault.mode not in ("flip", "stuck0", "stuck1"):
+            raise ValueError(f"Unbekanntes Zeitverhalten oder Fehlermodell: {fault.timing}, {fault.mode}")
+
+        # Wahrscheinlichkeit bei intermittierenden Fehlern validieren
+        if fault.timing == "intermittent" and not 0 < fault.prob < 1:
+            raise ValueError("Bei intermittent muss prob zwischen 0 und 1 liegen")
+
+        # Sinnhaftigkeit bei wiederholten Bitflips in Gewichten/Biases prüfen
+        # Gewicht/Bias werden aus ihrem alten Wert aktualisiert: wiederholter (permanter) Bitflip würde das Bit nur hin- und herkippen -> nur Stuck-at
+        if fault.timing != "transient" and fault.mode == "flip" and isinstance(fault, (WeightFault, BiasFault)):
+            raise ValueError("Wiederholter Bitflip in Gewicht/Bias kippt das Bit nur hin und her, dafür stuck0/stuck1 nehmen")
+
+        # Sinnhaftigkeit bei transienten Stuck-at prüfen
+        if fault.timing == "transient" and fault.mode != "flip":
+            raise ValueError("Transienter Stuck-at ist entweder ein Bitflip oder wirkungslos, dafür mode='flip' nehmen")
+
+        # Bild im Batch prüfen (nur bei Faults: PreActivation, PostActivation, DataGrad)
+        if hasattr(fault, "sample_in_batch"):
+            if not 0 <= fault.sample_in_batch < batch_size:
+                raise ValueError(f"sample_in_batch {fault.sample_in_batch} gibt es bei Batchgröße {batch_size} nicht (0–{batch_size - 1})")
+            
+            letzter_batch = len(train_set) % batch_size or batch_size   # Rest 0 = letzter Batch ist voll, Ansonsten ist der Batch kleiner als die batch_size
+            
+            if fault.timing == "transient" and fault.iteration == len(train_loader) - 1 and fault.sample_in_batch >= letzter_batch:
+                raise ValueError(f"Transienter Fehler in Iteration {fault.iteration}: der letzte Batch hat nur {letzter_batch} Bilder, "
+                                 f"die Injektion würde nie stattfinden")
 
     # Modell
     model = MODELS[model_name]()
@@ -430,7 +540,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
 
     rows = []
     for epoch in range (1, epochs + 1):
-        saved_losses, aborted = train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault, lr_scheduler)
+        saved_losses, aborted = train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault, lr_scheduler, fi_gen)
         saved_accuracy = None if aborted else test_one_epoch(model, test_loader)
 
         #Losses je iteration (Batch) der Epoche speichern, enumerate erzeugt Tupel (Index, Wert) also (Iteration, Loss)
@@ -540,6 +650,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
     if fault is not None:
         fault_path = folder / f"{fault_name(fault)}.csv"
         save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate), fault_path)
+        save_injection_log(fault_path.with_name(fault_path.stem + "_injektionen.csv"))
         plot_run(golden_path, fault_path, fault)
 
 
@@ -556,45 +667,48 @@ LEARNING_RATE = 1e-2 #Maximale Lernrate bei WSD, sonst konstante Lernrate
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 fault = None # nur Golden Run
-#fault = WeightFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) #Bitpos 31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse
-#  Gewicht von Neuron 6 (dim1) Hidden Layer 2 in fc3 zum Ausgabe Neuron 6 (Ziffer 6)
 
-#fault = BiasFault(epoch=1, iteration=500, fc_layer=1, neuron=3, bit_pos=31)
-#fault = BiasFault(epoch=1, iteration=500, fc_layer=2, neuron=3, bit_pos=30)
-#fault = BiasFault(epoch=1, iteration=937, fc_layer=2, neuron=3, bit_pos=30)
+# FAULTS = [
+#     WeightFault(epoch=3, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30),
+#     WeightFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31),
+#     BiasFault(epoch=5, iteration=937, fc_layer=2, neuron=3, bit_pos=30),
+#     PreActivationFault(epoch=1, iteration=100, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30),
+#     PostActivationFault(epoch=3, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=30),
+#     WeightGradFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=30),
+#     BiasGradFault(epoch=3, iteration=500, fc_layer=2, neuron=3, bit_pos=31),
+#     DataGradFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=30),
+#     WeightFault(epoch=5, iteration=700, fc_layer=1, k=3, dim1=0, bit_pos=22),
+#     BiasFault(epoch=1, iteration=100, fc_layer=0, neuron=3, bit_pos=26),
+#     PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=28),   # Kollaps
+#     PostActivationFault(epoch=5, iteration=600, fc_layer=0, sample_in_batch=46, neuron=231, bit_pos=27),  # dauerhaft schlechter
+#     PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=27),   # zum Vergleich: erholt sich
 
-
-#fault = PreActivationFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30)
-#fault = PostActivationFault(epoch=1, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=31)
-
-
-
-#fault = WeightGradFault(epoch=1, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30) 
-#fault = BiasGradFault(epoch=1, iteration=936, fc_layer=2, neuron=3, bit_pos=30)
-#fault = DataGradFault(epoch=1, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=31)
-
-#run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
-
-
-
-#Schleife für 10 Fehlerläufe
+#     # Neue Modi
+#     WeightFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=29, timing="permanent", mode="stuck1"),  # T1: Bit schon 1 -> keine Abweichung
+#     WeightFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=29, timing="permanent", mode="stuck0"),  # T2: Gewicht dauerhaft ~0
+#     BiasFault(epoch=3, iteration=500, fc_layer=0, neuron=3, bit_pos=22, timing="permanent", mode="stuck1"),         # T3: Abweichung ab 2376
+#     PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=27, timing="permanent"),  # T5: wiederholter Bitflip, Vergleich mit transient
+#     WeightGradFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=22, timing="permanent", mode="stuck1"),     # T6: Abweichung ab 2377
+#     DataGradFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=27, timing="intermittent", prob=0.05),  # T7: Abweichung ab 2377
+#     PreActivationFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=26, timing="intermittent", prob=0.05, mode="stuck1"),  # T8: Abweichung ab 2376
+# ]
 
 FAULTS = [
-    WeightFault(epoch=3, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30),
-    WeightFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=31),
-    BiasFault(epoch=5, iteration=937, fc_layer=2, neuron=3, bit_pos=30),
-    PreActivationFault(epoch=1, iteration=100, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=30),
-    PostActivationFault(epoch=3, iteration=500, fc_layer=1, sample_in_batch=0, neuron=3, bit_pos=30),
-    WeightGradFault(epoch=3, iteration=500, fc_layer=0, k=0, dim1=406, bit_pos=30),
-    BiasGradFault(epoch=3, iteration=500, fc_layer=2, neuron=3, bit_pos=31),
-    DataGradFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, dim1=3, bit_pos=30),
-    WeightFault(epoch=5, iteration=700, fc_layer=1, k=3, dim1=0, bit_pos=22),
-    BiasFault(epoch=1, iteration=100, fc_layer=0, neuron=3, bit_pos=26),
-    PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=28),   # Kollaps
-    PostActivationFault(epoch=5, iteration=600, fc_layer=0, sample_in_batch=46, neuron=231, bit_pos=27),  # dauerhaft schlechter
-    PostActivationFault(epoch=3, iteration=500, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=27),   # zum Vergleich: erholt sich
+    WeightFault(epoch=4, iteration=800, fc_layer=1, k=3, dim1=0, bit_pos=22, timing="permanent", mode="stuck1"),
+    WeightFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, timing="intermittent", prob=0.1, mode="stuck0"),
+    BiasFault(epoch=4, iteration=800, fc_layer=0, neuron=3, bit_pos=22, timing="permanent", mode="stuck0"),
+    BiasFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, timing="intermittent", prob=0.1, mode="stuck1"),
+    PreActivationFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=45, neuron=3, bit_pos=22, timing="permanent"),
+    PreActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=10, neuron=7, bit_pos=26, timing="intermittent", prob=0.1, mode="stuck1"),
+    PostActivationFault(epoch=4, iteration=800, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=22, timing="permanent", mode="stuck1"),
+    PostActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=5, neuron=20, bit_pos=27, timing="intermittent", prob=0.1),
+    WeightGradFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, timing="permanent", mode="stuck0"),
+    WeightGradFault(epoch=4, iteration=800, fc_layer=2, k=6, dim1=40, bit_pos=26, timing="intermittent", prob=0.1),
+    BiasGradFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, timing="permanent", mode="stuck1"),
+    BiasGradFault(epoch=4, iteration=800, fc_layer=1, neuron=5, bit_pos=26, timing="intermittent", prob=0.1),
+    DataGradFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=50, dim1=3, bit_pos=22, timing="permanent", mode="stuck1"),
+    DataGradFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=3, dim1=100, bit_pos=27, timing="intermittent", prob=0.1),
 ]
-
 
 def run_script(fault):
     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)

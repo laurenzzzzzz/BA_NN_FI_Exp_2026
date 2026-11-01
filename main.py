@@ -502,9 +502,17 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
             
             letzter_batch = len(train_set) % batch_size or batch_size   # Rest 0 = letzter Batch ist voll, Ansonsten ist der Batch kleiner als die batch_size
             
-            if fault.timing == "transient" and fault.iteration == len(train_loader) - 1 and fault.sample_in_batch >= letzter_batch:
-                raise ValueError(f"Transienter Fehler in Iteration {fault.iteration}: der letzte Batch hat nur {letzter_batch} Bilder, "
+            # sample_in_batch liegt in der Startiteration des injizierten Fehlers außerhalb des (kleineren) letzten Batches
+            sample_nicht_im_letzten_batch = fault.iteration == len(train_loader) - 1 and fault.sample_in_batch >= letzter_batch
+            # Nach der Startiteration folgt keine Iteration mehr, in der der Fehler wirken könnte
+            keine_weitere_iteration = fault.timing == "transient" or fault.epoch == epochs
+
+            if sample_nicht_im_letzten_batch and keine_weitere_iteration:
+                raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration}: der letzte Batch hat nur {letzter_batch} Bilder, "
                                  f"die Injektion würde nie stattfinden")
+
+
+
 
     # Modell
     model = MODELS[model_name]()

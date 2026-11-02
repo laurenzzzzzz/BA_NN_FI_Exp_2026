@@ -466,7 +466,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
     ##Zufallsgenerator für DataLoader
     data_gen = torch.Generator().manual_seed(seed)
     ##Zufallsgenerator für Fehlerinjektion
-    fi_gen = torch.Generator().manual_seed(seed)
+    fi_gen = torch.Generator().manual_seed(seed+3) #eigener Seed damit nicht dieselbe Zahlenfolge wie data_gen
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, generator=data_gen)
     test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall

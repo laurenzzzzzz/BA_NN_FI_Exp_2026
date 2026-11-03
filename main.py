@@ -58,9 +58,8 @@ class LeNet300100(nn.Module):
 ##Basis-Klasse für die Fehlerarten
 @dataclass(kw_only=True)
 class FaultBase:
-    timing: str = "transient"   # "transient", "permanent" oder "intermittent" # STANDARTWERT BEI NICHTANGABE: TRANSIENT
     mode: str = "flip"          # "flip", "stuck0" oder "stuck1" # STANDARTWERT BEI NICHTANGABE: FLIP
-    prob: float = 1.0           # nur bei "intermittent": Wahrscheinlichkeit je Trainingsschritt nach dem ersten
+    prob: float = 1.0           # nur bei Stuck-at: Wahrscheinlichkeit je Iteration nach dem Startschritt; 1.0 = permanent, < 1 = intermittierend
 
 @dataclass
 class WeightFault(FaultBase):
@@ -124,32 +123,25 @@ class DataGradFault(FaultBase):
     dim1: int              # Neurons dessen Gradient des h Wert werden soll (das vor fc_layer liegt)
     bit_pos: int           # welches Bit kippt
 
-def fault_name_base(fault):
+def fault_name(fault):
     # Dateiname für die Ergebnisse
     if fault is None:
         return "golden"
+    zusatz = f"_{fault.mode}" if fault.prob == 1.0 else f"_{fault.mode}_{fault.prob}"
     if isinstance(fault, WeightFault):
-        return f"weight_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
+        return f"weight_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, BiasFault):
-        return f"bias_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
+        return f"bias_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, PreActivationFault):
-        return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
+        return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, PostActivationFault):
-        return f"postact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}"
+        return f"postact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, WeightGradFault):
-        return f"wgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}"
+        return f"wgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}_{fault.mode}{zusatz}"
     if isinstance(fault, BiasGradFault):
-        return f"bgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}"
+        return f"bgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}_{fault.mode}{zusatz}"
     if isinstance(fault, DataGradFault):
-        return f"dgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_d{fault.dim1}_b{fault.bit_pos}"
-    
-def fault_name(fault):
-    if fault is None:
-        return "golden"
-    suffix = ""
-    if fault.timing != "transient" or fault.mode != "flip":
-        suffix = f"_{fault.timing}{fault.prob if fault.timing == 'intermittent' else ''}_{fault.mode}"
-    return fault_name_base(fault) + suffix
+        return f"dgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_d{fault.dim1}_b{fault.bit_pos}_{fault.mode}{zusatz}"
 
 # Protokoll der Injektionen des aktuellen Laufs (jeder Prozess hat seine eigene Liste)
 INJECTION_LOG = []
@@ -326,11 +318,11 @@ def fault_active(fault, epoch, batch_idx, iters_per_epoch, fi_gen):
         return False
     if step == start:
         return True # im ersten Schritt wirkt Fehler immer
-    if fault.timing == "transient":
-        return False
-    if fault.timing == "permanent":
-        return True
-    return torch.rand(1, generator=fi_gen).item() < fault.prob   # intermittent
+    if fault.mode == "flip":
+        return False  # Bitflip = transient: nur im Startschritt
+    if fault.prob == 1.0:
+        return True  # Stuck-at mit prob 1 = permanent
+    return torch.rand(1, generator=fi_gen).item() < fault.prob   # Stuck-at mit prob < 1 = intermittierend
 
 # WSD = Warmup, Stable, Decay, Lernratenplan: linearer Anstieg in Warmup-Phase, dann konstante Lernrate, dann lineares Abfallen in Decay-Phase
 def wsd_factor(step, total_steps, warmup=0.05, decay=0.10): #5% Warmup, 10% Decay
@@ -478,22 +470,19 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
             raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration} gibt es nicht: "
                             f"Epochen 1–{epochs}, Iterationen 0–{len(train_loader) - 1} bei Batchgröße {batch_size}")
 
-        # Zeitverhalten und Fehlermodell validieren
-        if fault.timing not in ("transient", "permanent", "intermittent") or fault.mode not in ("flip", "stuck0", "stuck1"):
-            raise ValueError(f"Unbekanntes Zeitverhalten oder Fehlermodell: {fault.timing}, {fault.mode}")
+        # Fehlermodell validieren
+        if fault.mode not in ("flip", "stuck0", "stuck1"):
+            raise ValueError(f"Unbekanntes Fehlermodell: {fault.mode}")
 
-        # Wahrscheinlichkeit bei intermittierenden Fehlern validieren
-        if fault.timing == "intermittent" and not 0 < fault.prob < 1:
-            raise ValueError("Bei intermittent muss prob zwischen 0 und 1 liegen")
+        # prob gilt nur für Stuck-at; ein Bitflip ist transient und wirkt nur im Startschritt
+        if fault.mode == "flip" and fault.prob != 1.0:
+            raise ValueError("prob gilt nur für Stuck-at, ein Bitflip wirkt nur im Startschritt")
 
-        # Sinnhaftigkeit bei wiederholten Bitflips in Gewichten/Biases prüfen
-        # Gewicht/Bias werden aus ihrem alten Wert aktualisiert: wiederholter (permanter) Bitflip würde das Bit nur hin- und herkippen -> nur Stuck-at
-        if fault.timing != "transient" and fault.mode == "flip" and isinstance(fault, (WeightFault, BiasFault)):
-            raise ValueError("Wiederholter Bitflip in Gewicht/Bias kippt das Bit nur hin und her, dafür stuck0/stuck1 nehmen")
+        # prob = 1 permanent, 0 < prob < 1 intermittierend
+        if not 0 < fault.prob <= 1:
+            raise ValueError("prob muss größer 0 und höchstens 1 sein (1 = permanent)")
 
-        # Sinnhaftigkeit bei transienten Stuck-at prüfen
-        if fault.timing == "transient" and fault.mode != "flip":
-            raise ValueError("Transienter Stuck-at ist entweder ein Bitflip oder wirkungslos, dafür mode='flip' nehmen")
+
 
         # Bild im Batch prüfen (nur bei Faults: PreActivation, PostActivation, DataGrad)
         if hasattr(fault, "sample_in_batch"):
@@ -505,7 +494,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
             # sample_in_batch liegt in der Startiteration des injizierten Fehlers außerhalb des (kleineren) letzten Batches
             sample_nicht_im_letzten_batch = fault.iteration == len(train_loader) - 1 and fault.sample_in_batch >= letzter_batch
             # Nach der Startiteration folgt keine Iteration mehr, in der der Fehler wirken könnte
-            keine_weitere_iteration = fault.timing == "transient" or fault.epoch == epochs
+            keine_weitere_iteration = fault.mode == "flip" or fault.epoch == epochs
 
             if sample_nicht_im_letzten_batch and keine_weitere_iteration:
                 raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration}: der letzte Batch hat nur {letzter_batch} Bilder, "
@@ -704,20 +693,27 @@ fault = None # nur Golden Run
 # ]
 
 FAULTS = [
-    WeightFault(epoch=4, iteration=800, fc_layer=1, k=3, dim1=0, bit_pos=22, timing="permanent", mode="stuck1"),
-    WeightFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, timing="intermittent", prob=0.1, mode="stuck0"),
-    BiasFault(epoch=4, iteration=800, fc_layer=0, neuron=3, bit_pos=22, timing="permanent", mode="stuck0"),
-    BiasFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, timing="intermittent", prob=0.1, mode="stuck1"),
-    PreActivationFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=45, neuron=3, bit_pos=22, timing="permanent"),
-    PreActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=10, neuron=7, bit_pos=26, timing="intermittent", prob=0.1, mode="stuck1"),
-    PostActivationFault(epoch=4, iteration=800, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=22, timing="permanent", mode="stuck1"),
-    PostActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=5, neuron=20, bit_pos=27, timing="intermittent", prob=0.1),
-    WeightGradFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, timing="permanent", mode="stuck0"),
-    WeightGradFault(epoch=4, iteration=800, fc_layer=2, k=6, dim1=40, bit_pos=26, timing="intermittent", prob=0.1),
-    BiasGradFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, timing="permanent", mode="stuck1"),
-    BiasGradFault(epoch=4, iteration=800, fc_layer=1, neuron=5, bit_pos=26, timing="intermittent", prob=0.1),
-    DataGradFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=50, dim1=3, bit_pos=22, timing="permanent", mode="stuck1"),
-    DataGradFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=3, dim1=100, bit_pos=27, timing="intermittent", prob=0.1),
+    # Gewicht
+    WeightFault(epoch=4, iteration=800, fc_layer=1, k=3, dim1=0, bit_pos=22, mode="stuck1"),                                   # permanent
+    WeightFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, mode="stuck0", prob=0.1),                       # intermittierend
+    # Bias
+    BiasFault(epoch=4, iteration=800, fc_layer=0, neuron=3, bit_pos=22, mode="stuck0"),                                        # permanent
+    BiasFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, mode="stuck1", prob=0.1),                              # intermittierend
+    # Prä-Aktivierung
+    PreActivationFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=45, neuron=3, bit_pos=22, mode="stuck1"),           # permanent
+    PreActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=10, neuron=7, bit_pos=26, mode="stuck1", prob=0.1), # intermittierend
+    # Post-Aktivierung
+    PostActivationFault(epoch=4, iteration=800, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=22, mode="stuck1"),         # permanent
+    PostActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=5, neuron=20, bit_pos=27, mode="stuck1", prob=0.1),# intermittierend
+    # Gewichtsgradient
+    WeightGradFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, mode="stuck0"),                             # permanent
+    WeightGradFault(epoch=4, iteration=800, fc_layer=2, k=6, dim1=40, bit_pos=26, mode="stuck1", prob=0.1),                    # intermittierend
+    # Bias-Gradient
+    BiasGradFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, mode="stuck1"),                                    # permanent
+    BiasGradFault(epoch=4, iteration=800, fc_layer=1, neuron=5, bit_pos=26, mode="stuck1", prob=0.1),                          # intermittierend
+    # Data Gradient
+    DataGradFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=50, dim1=3, bit_pos=22, mode="stuck1"),                  # permanent
+    DataGradFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=3, dim1=100, bit_pos=27, mode="stuck0", prob=0.1),       # intermittierend
 ]
 
 def run_script(fault):

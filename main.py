@@ -74,8 +74,8 @@ class WeightFault(FaultBase):
 
 @dataclass
 class BiasFault(FaultBase):
-    epoch: int       # in welcher Epoche
-    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    epoch: int       # in welcher Epoche ist Startschritt
+    iteration: int   # in welcher Iteration (batch_idx) des Startschritt
     fc_layer: int    # Schicht
     neuron: int      # welches Neuron (hinter Ausgang der FCSchicht), dessen Bias verfälscht
     bit_pos: int     # welches Bit verfälscht
@@ -83,17 +83,17 @@ class BiasFault(FaultBase):
 @dataclass
 class PreActivationFault(FaultBase):
     # verfälscht die Ausgabe eines Wertes für eine Sample eines Neurons einer Linear-Schicht VOR Aktivierung (Prä-Aktivierung)
-    epoch: int       # in welcher Epoche
-    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    epoch: int       # in welcher Epoche ist Startschritt
+    iteration: int   # in welcher Iteration (batch_idx) des Startschritt
     fc_layer: int          # Schicht, deren Ausgabe verfälscht wird (0 = fc1, 1 = fc2, 2 = fc3)
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch bei batch_size= 64: (0–63, im letzten Batch einer Epoche nur 0–31)
     neuron: int            # welches Neuron (hinter Ausgang der FCSchicht),
     bit_pos: int           # welches Bit verfälscht
 @dataclass
 class PostActivationFault(FaultBase):
-    epoch: int       # in welcher Epoche
-    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
-    fc_layer: int          # FC-Schicht, nach deren Aktivierung h verfälscht wird (auf Grafik h nach Aktivierung)
+    epoch: int       # in welcher Epoche ist Startschritt
+    iteration: int   # in welcher Iteration (batch_idx) des Startschritt
+    fc_layer: int          # FC-Schicht, nach deren Aktivierung h verfälscht wird (auf Grafik h nach Aktivierung); nicht die letzte, da der Hook an fc_layer + 1 sitzt
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im akutellen Batch
     neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht), dessen h verfälscht wird
     bit_pos: int           # welches Bit verfälscht
@@ -101,26 +101,26 @@ class PostActivationFault(FaultBase):
 #Gradientenfehler entsteht erst nach der Loss-Berechnung, sichtbar wird  also erst im Loss der nächsten Iteration
 @dataclass
 class WeightGradFault(FaultBase):
-    epoch: int       # in welcher Epoche
-    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    epoch: int       # in welcher Epoche ist Startschritt
+    iteration: int   # in welcher Iteration (batch_idx) des Startschritt
     fc_layer: int    # FC Schicht
     k: int           # Empfänger Neuron (nach Ausgang dieser FC Schicht) (Zeile der Gewichtsmatrix)
     dim1: int        # Sender Neuron (vor Eingang in FC Schicht) (Spalte der Gewichtsmatrix)
     bit_pos: int     # welches Bit verfälscht
 @dataclass
 class BiasGradFault(FaultBase):
-    epoch: int       # in welcher Epoche
-    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
+    epoch: int       # in welcher Epoche ist Startschritt
+    iteration: int   # in welcher Iteration (batch_idx) des Startschritt
     fc_layer: int    # FC-Schicht 
     neuron: int      # Neuron hinter Ausgang der FC-Schicht = Index in bias.grad (out_features)
     bit_pos: int     # welches Bit verfälscht
 @dataclass
 class DataGradFault(FaultBase):
-    epoch: int       # in welcher Epoche
-    iteration: int   # in welcher Iteration (batch_idx) der Fehler wirkt
-    fc_layer: int          # FC-Schicht, in der das h hineingeht dessen Gradient verfälscht wird (also die nächste Schicht, die h als Eingang hat)
+    epoch: int       # in welcher Epoche ist Startschritt
+    iteration: int   # in welcher Iteration (batch_idx) des Startschritt
+    fc_layer: int          # FC-Schicht, in der das h hineingeht dessen Gradient verfälscht wird (also die nächste Schicht, die h als Eingang hat); ab 1, da fc1 die Bilder als Eingang hat
     sample_in_batch: int   # Position des Bilds im Batch
-    dim1: int              # Neurons dessen Gradient des h Wert werden soll (das vor fc_layer liegt)
+    dim1: int              # Neuron am Eingang von fc_layer, dessen Gradient ∂L/∂h verfälscht wird
     bit_pos: int           # welches Bit verfälscht
 
 def fault_name(fault):

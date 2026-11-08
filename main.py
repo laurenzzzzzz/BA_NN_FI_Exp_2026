@@ -89,6 +89,7 @@ class PreActivationFault(FaultBase):
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch bei batch_size= 64: (0–63, im letzten Batch einer Epoche nur 0–31)
     neuron: int            # welches Neuron (hinter Ausgang der FCSchicht),
     bit_pos: int           # welches Bit verfälscht
+
 @dataclass
 class PostActivationFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
@@ -107,6 +108,7 @@ class WeightGradFault(FaultBase):
     k: int           # Empfänger Neuron (nach Ausgang dieser FC Schicht) (Zeile der Gewichtsmatrix)
     dim1: int        # Sender Neuron (vor Eingang in FC Schicht) (Spalte der Gewichtsmatrix)
     bit_pos: int     # welches Bit verfälscht
+
 @dataclass
 class BiasGradFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
@@ -114,6 +116,7 @@ class BiasGradFault(FaultBase):
     fc_layer: int    # FC-Schicht 
     neuron: int      # Neuron hinter Ausgang der FC-Schicht = Index in bias.grad (out_features)
     bit_pos: int     # welches Bit verfälscht
+
 @dataclass
 class DataGradFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
@@ -143,30 +146,8 @@ def fault_name(fault):
     if isinstance(fault, DataGradFault):
         return f"dgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_d{fault.dim1}_b{fault.bit_pos}{zusatz}"
 
-# Protokoll der Injektionen des aktuellen Laufs (jeder Prozess hat seine eigene Liste)
-INJECTION_LOG = []
-CURRENT_STEP = {"epoch": 0, "iteration": 0}   # wird in train_one_epoch je Iteration gesetzt
 
-def float_bits(v):
-    # FP32-Bitmuster eines Werts als 32 Zeichen 0/1
-    # wandelt Fließkommazahl (v) in ihre exakte 32-Bit-Binärdarstellung (IEEE 754) um und gibt diese als Text-String
-    return f"{struct.unpack('<I', struct.pack('<f', v))[0]:032b}"
 
-def log_injection(ort, index, fault, before, after):
-    INJECTION_LOG.append({
-        "epoch": CURRENT_STEP["epoch"], "iteration": CURRENT_STEP["iteration"],
-        "ort": ort, "index": index, "bit": fault.bit_pos, "mode": fault.mode,
-        "vorher": repr(before), "nachher": repr(after),
-        "vorher_bits": float_bits(before), "nachher_bits": float_bits(after),
-    })
-
-def save_injection_log(path):
-    fields = ["epoch", "iteration", "ort", "index", "bit", "mode", "vorher", "nachher", "vorher_bits", "nachher_bits"]
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(INJECTION_LOG)
-############
 
 # Fehlermodell
 def apply_fault(x, bit, mode):
@@ -179,7 +160,7 @@ def apply_fault(x, bit, mode):
     elif mode == "stuck0":
         bits &= ~(1 << bit)   # Bit auf 0 setzen
     return y
-
+############
 
 # Fehlerort
 def inject_weight_fault(model, pfi, fault):
@@ -270,8 +251,6 @@ def inject_post_activation_fault(model, fault, images, labels):
     handle.remove()
     return loss
 
-
-
 def inject_weight_grad_fault(model, fault):
     layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
     grad = layers[fault.fc_layer].weight.grad # Gewichtsgradient dL/dW von backward() gerade berechnet
@@ -307,7 +286,115 @@ def inject_data_grad_fault(model, fault, images, labels):
     loss.backward()
     handle.remove()
     return loss
+############
 
+
+# Logging
+# Protokoll der Injektionen des aktuellen Laufs (jeder Prozess hat seine eigene Liste)
+INJECTION_LOG = []
+CURRENT_STEP = {"epoch": 0, "iteration": 0}   # wird in train_one_epoch je Iteration gesetzt
+
+def float_bits(v):
+    # FP32-Bitmuster eines Werts als 32 Zeichen 0/1
+    # wandelt Fließkommazahl (v) in ihre exakte 32-Bit-Binärdarstellung (IEEE 754) um und gibt diese als Text-String
+    return f"{struct.unpack('<I', struct.pack('<f', v))[0]:032b}"
+
+def log_injection(ort, index, fault, before, after):
+    INJECTION_LOG.append({
+        "epoch": CURRENT_STEP["epoch"], "iteration": CURRENT_STEP["iteration"],
+        "ort": ort, "index": index, "bit": fault.bit_pos, "mode": fault.mode,
+        "vorher": repr(before), "nachher": repr(after),
+        "vorher_bits": float_bits(before), "nachher_bits": float_bits(after),
+    })
+
+def save_injection_log(path):
+    fields = ["epoch", "iteration", "ort", "index", "bit", "mode", "vorher", "nachher", "vorher_bits", "nachher_bits"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(INJECTION_LOG)
+
+######
+def save_rows(rows, path):
+    # Ergebnisse in csv Datei speichern
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Gespeichert: {path}")
+
+def read_rows(path):
+    # Liest eine Ergebnis-CSV: Loss je Iteration, Epoche je Iteration, Test-Accuracy je Epoche
+    losses, epochs, accs = [], [], {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            losses.append(float(r["loss"]))  # "nan" und "inf" werden korrekt zu float
+            epochs.append(int(r["epoch"]))
+            if r["test_acc"] != "":  # nur in der letzten Iteration jeder Epoche gefüllt
+                accs[int(r["epoch"])] = float(r["test_acc"])
+    return losses, epochs, accs
+
+def plot_run(golden_path, fault_path, fault):
+    # Vergleicht Fehlerlauf mit Golden Run und speichert Diagramm als PNG
+    g_loss, g_epochs, g_acc = read_rows(golden_path)
+    f_loss, _, f_acc = read_rows(fault_path)
+
+    # Fortlaufende x-Achse: Zeilennummer in der CSV (beide Dateien haben dieselbe Reihenfolge)
+    x_golden = range(len(g_loss))
+    x_fehler = range(len(f_loss))
+
+    # Abweichung je Iteration; zip hört beim kürzeren Lauf auf (Fehlerlauf bei Abbruch)
+    delta = [abs(f - g) for f, g in zip(f_loss, g_loss)]
+
+    # Injektionszeitpunkt auf der fortlaufenden Achse
+    iters_pro_epoche = g_epochs.count(1)
+    inj_x = (fault.epoch - 1) * iters_pro_epoche + fault.iteration
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(10, 6))
+
+    # Oben: Loss beider Läufe
+    ax1.plot(x_golden, g_loss, color="#2a78d6", linewidth=1, label="Golden Run")
+    ax1.plot(x_fehler, f_loss, color="#eb6834", linewidth=1, label="Fehlerlauf")
+    ax1.set_ylabel("Loss")
+    ax1.legend()
+
+    ax1.set_yscale("log")
+
+    # Unten: Abweichung vom Golden Run (log-Skala nur, wenn es überhaupt eine Abweichung gibt)
+    if any(d > 0 for d in delta):
+        ax2.plot(range(len(delta)), delta, color="#eb6834", linewidth=1)
+        ax2.set_yscale("log", nonpositive="mask")  # Werte <= 0 (Δ = 0 vor der Injektion) nicht zeichnen
+    else:
+        ax2.text(0.5, 0.5, "keine Abweichung im Loss", transform=ax2.transAxes,
+                 ha="center", va="center", color="gray")
+    ax2.set_ylabel("|Loss Fehler - Loss Golden|")
+    ax2.set_xlabel("Iteration (fortlaufend über alle Epochen)")
+
+    for ax in (ax1, ax2):
+        ax.axvline(inj_x, color="gray", linestyle="--", linewidth=1)
+
+    # Test-Accuracy der letzten Epoche; bei Abbruch gibt es im Fehlerlauf keine
+    last_epoch = max(g_acc)
+    acc_g = f"{g_acc[last_epoch]:.2%}"
+    if last_epoch in f_acc:
+        acc_f = f"{f_acc[last_epoch]:.2%}"
+    else:
+        acc_f = f"Abbruch bei Iteration {len(f_loss) - 1}"  # letzte Zeile ist die mit nan/inf
+    ax1.set_title(f"{fault_name(fault)} | Acc Golden {acc_g} | Fehler {acc_f}")
+
+    #out = Path(fault_path).with_suffix(".png")  # gleicher Name wie die CSV
+    out = Path(fault_path).parent / f"{fault_name(fault)}.png" 
+    fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
+    print(f"Gespeichert: {out}")
+############
+
+
+
+
+
+
+# Hilfsfunktionen für die Fehlerinjektion
 # Entscheidet ob Fehler in dieser Epoche u Iteration injiziert, abhängig von Fehlerart (transient, permanent, intermittent)
 def fault_active(fault, epoch, batch_idx, iters_per_epoch, fi_gen):
     if fault is None:
@@ -324,17 +411,25 @@ def fault_active(fault, epoch, batch_idx, iters_per_epoch, fi_gen):
         return True  # Stuck-at mit prob 1 = permanent
     return torch.rand(1, generator=fi_gen).item() < fault.prob   # Stuck-at mit prob < 1 = intermittierend
 
-# WSD = Warmup, Stable, Decay, Lernratenplan: linearer Anstieg in Warmup-Phase, dann konstante Lernrate, dann lineares Abfallen in Decay-Phase
-def wsd_factor(step, total_steps, warmup=0.05, decay=0.10): #5% Warmup, 10% Decay
-    # Faktor für die Lernrate in Iteration step (0 ... total_steps-1), wird mit der maximalen Lernrate multipliziert
+# Hilfsfunktionen für Modell Training
+
+# Phasengrenzen des WSD-Plans errechnen 
+def wsd_boundaries(total_steps, warmup=0.05, decay=0.10): #5% Warmup, 10% Decay
     warmup_steps = round(warmup * total_steps)
     decay_steps = round(decay * total_steps)
     decay_start = total_steps - decay_steps
+    return warmup_steps, decay_steps, decay_start
+
+# WSD = Warmup, Stable, Decay, Lernratenplan: linearer Anstieg in Warmup-Phase, dann konstante Lernrate, dann lineares Abfallen in Decay-Phase
+def wsd_factor(step, total_steps):
+    # Faktor für die Lernrate in Iteration step (0 ... total_steps-1), wird mit der maximalen Lernrate multipliziert
+    warmup_steps, decay_steps, decay_start = wsd_boundaries(total_steps)
     if step < warmup_steps: #Schritt ist in Warmup-Phase
         return (step + 1) / warmup_steps          # Warmup: linear von klein bis 1
     if step < decay_start:
         return 1.0                                # Stable: volle Lernrate
     return (total_steps - step) / decay_steps     # Decay: linear von 1 Richtung 0
+
 
 def train_one_epoch(model, train_loader, optimizer, epoch, pfi, fault=None, lr_scheduler=None, fi_gen=None):
     # Training mit Verlustfunktion negative Log-Likelihood Loss (NLLLoss) 
@@ -426,6 +521,9 @@ def test_one_epoch(model, test_loader):
     print(f"Test-Accuracy: {saved_accuracy:.2%}")
     return saved_accuracy
 
+############
+
+
 
 # =============================================================================
 # Daten (enthalten keinen Zufall deshalb nur einmal geladen)
@@ -446,6 +544,10 @@ MODELS = {
 }
 
 
+
+# Experimentdurchführung
+
+# Hauptfunktion für Trainingslauf und steuern der Fehlerinjektion sowie Logging und Ergebnisdateien
 def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
     
@@ -552,89 +654,8 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
 
     return rows
 
-######
-def save_rows(rows, path):
-    # Ergebnisse in csv Datei speichern
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["epoch", "iteration", "loss", "test_acc"])
-        writer.writeheader()
-        writer.writerows(rows)
-    print(f"Gespeichert: {path}")
 
-def read_rows(path):
-    # Liest eine Ergebnis-CSV: Loss je Iteration, Epoche je Iteration, Test-Accuracy je Epoche
-    losses, epochs, accs = [], [], {}
-    with open(path, newline="") as f:
-        for r in csv.DictReader(f):
-            losses.append(float(r["loss"]))  # "nan" und "inf" werden korrekt zu float
-            epochs.append(int(r["epoch"]))
-            if r["test_acc"] != "":  # nur in der letzten Iteration jeder Epoche gefüllt
-                accs[int(r["epoch"])] = float(r["test_acc"])
-    return losses, epochs, accs
-
-
-
-
-def plot_run(golden_path, fault_path, fault):
-    # Vergleicht Fehlerlauf mit Golden Run und speichert Diagramm als PNG
-    g_loss, g_epochs, g_acc = read_rows(golden_path)
-    f_loss, _, f_acc = read_rows(fault_path)
-
-    # Fortlaufende x-Achse: Zeilennummer in der CSV (beide Dateien haben dieselbe Reihenfolge)
-    x_golden = range(len(g_loss))
-    x_fehler = range(len(f_loss))
-
-    # Abweichung je Iteration; zip hört beim kürzeren Lauf auf (Fehlerlauf bei Abbruch)
-    delta = [abs(f - g) for f, g in zip(f_loss, g_loss)]
-
-    # Injektionszeitpunkt auf der fortlaufenden Achse
-    iters_pro_epoche = g_epochs.count(1)
-    inj_x = (fault.epoch - 1) * iters_pro_epoche + fault.iteration
-
-    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(10, 6))
-
-    # Oben: Loss beider Läufe
-    ax1.plot(x_golden, g_loss, color="#2a78d6", linewidth=1, label="Golden Run")
-    ax1.plot(x_fehler, f_loss, color="#eb6834", linewidth=1, label="Fehlerlauf")
-    ax1.set_ylabel("Loss")
-    ax1.legend()
-
-    ax1.set_yscale("log")
-
-    # Unten: Abweichung vom Golden Run (log-Skala nur, wenn es überhaupt eine Abweichung gibt)
-    if any(d > 0 for d in delta):
-        ax2.plot(range(len(delta)), delta, color="#eb6834", linewidth=1)
-        ax2.set_yscale("log", nonpositive="mask")  # Werte <= 0 (Δ = 0 vor der Injektion) nicht zeichnen
-    else:
-        ax2.text(0.5, 0.5, "keine Abweichung im Loss", transform=ax2.transAxes,
-                 ha="center", va="center", color="gray")
-    ax2.set_ylabel("|Loss Fehler - Loss Golden|")
-    ax2.set_xlabel("Iteration (fortlaufend über alle Epochen)")
-
-    for ax in (ax1, ax2):
-        ax.axvline(inj_x, color="gray", linestyle="--", linewidth=1)
-
-    # Test-Accuracy der letzten Epoche; bei Abbruch gibt es im Fehlerlauf keine
-    last_epoch = max(g_acc)
-    acc_g = f"{g_acc[last_epoch]:.2%}"
-    if last_epoch in f_acc:
-        acc_f = f"{f_acc[last_epoch]:.2%}"
-    else:
-        acc_f = f"Abbruch bei Iteration {len(f_loss) - 1}"  # letzte Zeile ist die mit nan/inf
-    ax1.set_title(f"{fault_name(fault)} | Acc Golden {acc_g} | Fehler {acc_f}")
-
-    #out = Path(fault_path).with_suffix(".png")  # gleicher Name wie die CSV
-    out = Path(fault_path).parent / f"{fault_name(fault)}.png" 
-    fig.savefig(out, dpi=150, bbox_inches="tight")
-    plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
-    print(f"Gespeichert: {out}")
-#######
-
-
-
-
-
-
+# Hilfsfunktion für run_experiment: Ergebnisordner für Golden Run und Fehlerläufe
 def result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_rate):
     # Ein Ordner je Einstellung; darin der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden
     return Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}{learning_rate}"
@@ -651,6 +672,10 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
         save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate), fault_path)
         save_injection_log(folder / f"{name}_injektionen.csv")
         plot_run(golden_path, fault_path, fault)
+
+############
+
+
 
 
 # =============================================================================
@@ -716,8 +741,13 @@ FAULTS = [
     DataGradFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=3, dim1=100, bit_pos=27, mode="stuck0", prob=0.1),       # intermittierend
 ]
 
+# Hilfsfunktionen für parallele Ausführung der Fehlerläufe
 def run_script(fault):
     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+
+############
+
+
 
 if __name__ == "__main__":
     folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)

@@ -714,6 +714,7 @@ def result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_ra
     # Ein Ordner je Einstellung; darin der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden
     return Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}{learning_rate}"
 
+# Hauptfunktion für Experiment: Golden Run und Fehlerlauf starten, Ergebnisse speichern, ...
 def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     # Ein Ordner je Modell, Seed, Epochen, Lernratenplan, Batchgröße und Lernrate, ....
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.

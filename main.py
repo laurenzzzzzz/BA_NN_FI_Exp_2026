@@ -580,9 +580,99 @@ test_set = datasets.MNIST("./data", train=False, transform=transform)
 # https://numpy.org/doc/stable/reference/random/parallel.html
 ZWECK = {"init": 0, "daten": 1, "fi": 2, "fehlerliste": 3}   # neue Zwecke nur hinten anfügen, sonst ändern sich die Seeds
 
-def seed_fuer(seed, zweck):
-    return int(np.random.SeedSequence([ZWECK[zweck], seed]).generate_state(1)[0])
+def seed_fuer(seed, zweck, *zusatz):
+    # zusatz: weitere Zahlen, die in den Seed eingehen sollen (z. B. die Fehler-ID)
+    return int(np.random.SeedSequence([ZWECK[zweck], seed, *zusatz]).generate_state(1)[0])
 
+############
+
+# Zufällige Fehlerliste erzeugen, die in run_experiment() abgearbeitet wird
+
+# Fest gewählt werden Fehlerort (Fault-Klasse), Fehlermodell (mode, prob), (WSD)-Phase und Bitgruppe;
+# zufällig gezogen werden Schicht (falls nicht vorgegeben), Startschritt in  Phase, Bit in Gruppe und konkrete Element (k, dim1 ,.... je nach Ort)
+
+# Erster und letzter fortlaufender Trainingsschritt einer Phase des Lernratenplans
+def phase_range(phase, total_steps, lr_schedule):
+    if phase == "gesamt":
+        return 0, total_steps - 1
+    if lr_schedule != "wsd":
+        raise ValueError(f"Phase {phase} gibt es nur beim Lernratenplan wsd")
+    warmup_steps, _, decay_start = wsd_boundaries(total_steps)
+    if phase == "warmup":
+        return 0, warmup_steps - 1
+    if phase == "stable":
+        return warmup_steps, decay_start - 1
+    if phase == "decay":
+        return decay_start, total_steps - 1
+    raise ValueError(f"Unbekannte Phase: {phase}")
+
+BIT_GROUPS = {"vorzeichen": range(31, 32), "exponent": range(23, 31), "mantisse": range(0, 23)}
+BIT_FIXED = {"vorzeichen": 31, "exponent": 30, "mantisse": 22}   # fester Vertreter je Gruppe (höchstwertiges Bit)
+
+#Zufallszahl 0 ... anzahl-1 aus übergebenen Generator ziehen
+def draw_index(gen, anzahl):
+    # gleichverteilte ganze Zahl 0 ... anzahl-1 aus dem übergebenen Generator
+    return int(torch.randint(anzahl, (1,), generator=gen))
+
+#Generiert einen Zufälligen Fehler der in run_experiment() injiziert wird
+#Generiert einen Zufälligen Fehler der in run_experiment() injiziert wird
+def random_fault(fault_class, gen, model, *, mode, prob=1.0, phase, bit_group, bit_random,
+                 epochs, batch_size, lr_schedule, fc_layer=None):
+    # Zieht einen gültigen Fehler
+    # Es wird immer in derselben Reihenfolge gleich oft gezogen (Ort, Schritt, Bit, Bild),
+    # damit die Schalter fc_layer und bit_random die übrigen Ziehungen nicht verschieben
+    linear_layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
+    grenzen = ortsbereiche(fault_class, linear_layers)
+
+    # Ort (Schicht + Element): gleichverteilt über alle Elemente der erlaubten Schichten,
+    # große Schichten werden dadurch entsprechend ihrer Größe häufiger getroffen; bei vorgegebener Schicht nur in dieser
+    if fc_layer is not None and fc_layer not in grenzen:
+        raise ValueError(f"fc_layer {fc_layer} ist für {fault_class.__name__} nicht möglich, erlaubt: {list(grenzen)}")
+    schichten = [fc_layer] if fc_layer is not None else list(grenzen)
+    groessen = {s: math.prod(grenzen[s].values()) for s in schichten}   # Anzahl Elemente je Schicht, z. B. k * dim1
+    r = draw_index(gen, sum(groessen.values()))                         # ein Element aus allen Elementen
+    for s in schichten:                                                   # Schicht suchen, in die r fällt
+        if r < groessen[s]:
+            fc_layer = s
+            break
+        r -= groessen[s]
+    ort = {}
+    for name, obergrenze in reversed(list(grenzen[fc_layer].items())):   # r in die Indizes zerlegen, z. B. k und dim1
+        r, ort[name] = divmod(r, obergrenze)
+
+    # Startschritt: gleichverteilt innerhalb der Phase, umgerechnet in Epoche und Iteration
+    iters_pro_epoche = math.ceil(len(train_set) / batch_size)
+    erster, letzter = phase_range(phase, epochs * iters_pro_epoche, lr_schedule)
+    step = erster + draw_index(gen, letzter - erster + 1)
+    epoch, iteration = step // iters_pro_epoche + 1, step % iters_pro_epoche
+
+    # Bit: gleichverteilt innerhalb der Gruppe oder fester Vertreter der Gruppe
+    gruppe = BIT_GROUPS[bit_group]
+    gezogenes_bit = gruppe[draw_index(gen, len(gruppe))]
+    bit_pos = gezogenes_bit if bit_random else BIT_FIXED[bit_group]
+
+    # Bild im Batch: nur Positionen, die es im Batch der Startiteration gibt (letzter Batch ggf. kleiner)
+    if fault_class in (PreActivationFault, PostActivationFault, DataGradFault):
+        letzter_batch = len(train_set) % batch_size or batch_size
+        groesse = letzter_batch if iteration == iters_pro_epoche - 1 else batch_size
+        ort["sample_in_batch"] = draw_index(gen, groesse)
+
+    return fault_class(epoch=epoch, iteration=iteration, fc_layer=fc_layer, bit_pos=bit_pos,
+                       mode=mode, prob=prob, **ort)
+
+# Zieht Liste von verschiedenen Fehlern die in run_experiment() injiziert
+def draw_faults(anzahl, kampagnen_seed, model_name, **kwargs):
+    # Zieht anzahl verschiedene Fehler (ohne Zurücklegen: kein Fehler doppelt)
+    # Eigener Generator für Fehlerliste: einmal je Kampagne angelegt, alle Ziehungen laufen nacheinander über ihn
+    gen = torch.Generator().manual_seed(seed_fuer(kampagnen_seed, "fehlerliste"))
+    model = MODELS[model_name]()   # nur zum Auslesen Schichtgrößen
+    faults, namen = [], set()
+    while len(faults) < anzahl:
+        f = random_fault(gen=gen, model=model, **kwargs)
+        if fault_name(f) not in namen:
+            namen.add(fault_name(f))
+            faults.append(f)
+    return faults
 
 ############
 
@@ -648,8 +738,13 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
     torch.manual_seed(seed_fuer(seed, "init"))
     ##Zufallsgenerator für DataLoader
     data_gen = torch.Generator().manual_seed(seed_fuer(seed, "daten"))
+
     ##Zufallsgenerator für Fehlerinjektion genutzt für Wahrscheinlichkeit bei intermittierenden Fehlern (Stuck-at)
-    fi_gen = torch.Generator().manual_seed(seed_fuer(seed, "fi")) #eigener Seed damit nicht dieselbe Zahlenfolge wie data_gen
+
+    #Auftrittsmuster intermittierender Fehler gehört zum Fehler, nicht zum Training
+    fehler_id = int.from_bytes(fault_name(fault).encode(), "big") # Fehlername in Zahl umwandeln, damit jeder Fehler seine eigene Zufallsfolge hat (aber selber Fehler immer dieselbe)
+    fi_gen = torch.Generator().manual_seed(seed_fuer(seed, "fi", fehler_id)) #eigener Seed damit nicht dieselbe Zahlenfolge wie data_gen
+    # Ist Abhängig von SEED und Fehlername
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, generator=data_gen)
     test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall
@@ -739,13 +834,30 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
 ANZAHL_PROZESSE = 6 #Anzahl Performence Kerne unter macOS sysctl -n hw.perflevel0.physicalcpu
 
 MODEL_NAME = "lenet300100"
-SEED = 5
+SEED = 5 #Seed für Initialisierung der Gewichte, Zufallsgeneratoren für DataLoader
 ANZAHL_EPOCHS = 5
 BATCH_SIZE = 64
 LEARNING_RATE = 1e-2 #Maximale Lernrate bei WSD, sonst konstante Lernrate
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
-fault = None # nur Golden Run
+KAMPAGNEN_SEED = 1      # Seed für die Ziehung der Fehlerliste, unabhängig vom Trainings-Seed
+ANZAHL_FEHLER = 300 # Anzahl Fehlerläufe dieser Kampagne
+
+FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME,
+                     fault_class=PostActivationFault,
+                     mode="stuck1", prob=0.1,     # Fehlermodell: "flip", "stuck0", "stuck1"; prob nur bei Stuck-at (1.0 = permanent)
+                     phase="warmup",              # WSD-Phasen: "warmup", "stable", "decay" ; oder "gesamt"
+                     bit_group="exponent",        # "vorzeichen", "exponent" oder "mantisse"
+                     bit_random=False,            # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
+                     fc_layer=None,               # None = zufällige Schicht, sonst feste FC-Schicht
+                     epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
+
+
+
+
+
+
+#fault = None # nur Golden Run
 
 # FAULTS = [
 #     WeightFault(epoch=3, iteration=500, fc_layer=2, k=6, dim1=40, bit_pos=30),
@@ -772,29 +884,29 @@ fault = None # nur Golden Run
 #     PreActivationFault(epoch=3, iteration=500, fc_layer=2, sample_in_batch=0, neuron=3, bit_pos=26, timing="intermittent", prob=0.05, mode="stuck1"),  # T8: Abweichung ab 2376
 # ]
 
-FAULTS = [
-    # Gewicht
-    WeightFault(epoch=4, iteration=800, fc_layer=1, k=3, dim1=0, bit_pos=22, mode="stuck1"),                                   # permanent
-    WeightFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, mode="stuck0", prob=0.1),                       # intermittierend
-    # Bias
-    BiasFault(epoch=4, iteration=800, fc_layer=0, neuron=3, bit_pos=22, mode="stuck0"),                                        # permanent
-    BiasFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, mode="stuck1", prob=0.1),                              # intermittierend
-    # Prä-Aktivierung
-    PreActivationFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=45, neuron=3, bit_pos=22, mode="stuck1"),           # permanent
-    PreActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=10, neuron=7, bit_pos=26, mode="stuck1", prob=0.1), # intermittierend
-    # Post-Aktivierung
-    PostActivationFault(epoch=4, iteration=800, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=22, mode="stuck1"),         # permanent
-    PostActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=5, neuron=20, bit_pos=27, mode="stuck1", prob=0.1),# intermittierend
-    # Gewichtsgradient
-    WeightGradFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, mode="stuck0"),                             # permanent
-    WeightGradFault(epoch=4, iteration=800, fc_layer=2, k=6, dim1=40, bit_pos=26, mode="stuck1", prob=0.1),                    # intermittierend
-    # Bias-Gradient
-    BiasGradFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, mode="stuck1"),                                    # permanent
-    BiasGradFault(epoch=4, iteration=800, fc_layer=1, neuron=5, bit_pos=26, mode="stuck1", prob=0.1),                          # intermittierend
-    # Data Gradient
-    DataGradFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=50, dim1=3, bit_pos=22, mode="stuck1"),                  # permanent
-    DataGradFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=3, dim1=100, bit_pos=27, mode="stuck0", prob=0.1),       # intermittierend
-]
+# FAULTS = [
+#     # Gewicht
+#     WeightFault(epoch=4, iteration=800, fc_layer=1, k=3, dim1=0, bit_pos=22, mode="stuck1"),                                   # permanent
+#     WeightFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, mode="stuck0", prob=0.1),                       # intermittierend
+#     # Bias
+#     BiasFault(epoch=4, iteration=800, fc_layer=0, neuron=3, bit_pos=22, mode="stuck0"),                                        # permanent
+#     BiasFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, mode="stuck1", prob=0.1),                              # intermittierend
+#     # Prä-Aktivierung
+#     PreActivationFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=45, neuron=3, bit_pos=22, mode="stuck1"),           # permanent
+#     PreActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=10, neuron=7, bit_pos=26, mode="stuck1", prob=0.1), # intermittierend
+#     # Post-Aktivierung
+#     PostActivationFault(epoch=4, iteration=800, fc_layer=0, sample_in_batch=45, neuron=63, bit_pos=22, mode="stuck1"),         # permanent
+#     PostActivationFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=5, neuron=20, bit_pos=27, mode="stuck1", prob=0.1),# intermittierend
+#     # Gewichtsgradient
+#     WeightGradFault(epoch=4, iteration=800, fc_layer=0, k=0, dim1=406, bit_pos=22, mode="stuck0"),                             # permanent
+#     WeightGradFault(epoch=4, iteration=800, fc_layer=2, k=6, dim1=40, bit_pos=26, mode="stuck1", prob=0.1),                    # intermittierend
+#     # Bias-Gradient
+#     BiasGradFault(epoch=4, iteration=800, fc_layer=2, neuron=3, bit_pos=22, mode="stuck1"),                                    # permanent
+#     BiasGradFault(epoch=4, iteration=800, fc_layer=1, neuron=5, bit_pos=26, mode="stuck1", prob=0.1),                          # intermittierend
+#     # Data Gradient
+#     DataGradFault(epoch=4, iteration=800, fc_layer=2, sample_in_batch=50, dim1=3, bit_pos=22, mode="stuck1"),                  # permanent
+#     DataGradFault(epoch=4, iteration=800, fc_layer=1, sample_in_batch=3, dim1=100, bit_pos=27, mode="stuck0", prob=0.1),       # intermittierend
+# ]
 
 # Hilfsfunktionen für parallele Ausführung der Fehlerläufe
 def run_script(fault):

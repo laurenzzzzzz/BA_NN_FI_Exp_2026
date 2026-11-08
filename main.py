@@ -20,9 +20,11 @@ import matplotlib
 matplotlib.use("Agg") # Nur Datei generieren, keine GUI
 import matplotlib.pyplot as plt
 
-
 from dataclasses import dataclass
 
+import numpy as np # Für mehrere Seed generierung aus einem Seed
+
+# Modelle
 class LeNet300100(nn.Module):
     # Aktivierungsfunktionen log_Softmax und Relu
     def __init__(self):
@@ -52,6 +54,13 @@ class LeNet300100(nn.Module):
         return output
 
 #Eine FC-Schicht (nn.Linear) ist die Gewichtsmatrix zwischen zwei Neuronenschichten
+
+# Modelle über  Namen auswählbar
+MODELS = {
+    "lenet300100": LeNet300100,
+}
+############
+
 
 #Dataclasses für die versch. Fehlerarten
 
@@ -523,11 +532,9 @@ def test_one_epoch(model, test_loader):
 
 ############
 
-
-
-# =============================================================================
+# Daten für Trainings- und Testlauf laden
 # Daten (enthalten keinen Zufall deshalb nur einmal geladen)
-# =============================================================================
+
 #https://github.com/pytorch/examples/blob/main/mnist/main.py
 transform = transforms.Compose([
     transforms.ToTensor(), #Daten in Tensor umwandeln
@@ -538,12 +545,21 @@ train_set = datasets.MNIST("./data", train=True, download=True, transform=transf
 test_set = datasets.MNIST("./data", train=False, transform=transform)
 
 
-# Modelle über  Namen auswählbar
-MODELS = {
-    "lenet300100": LeNet300100,
-}
+############
 
 
+
+# Seeds für Zufallsgeneratoren
+# Je Zweck  eigener Seed, abgeleitet aus Basis-Seed + Zweck über SeedSequence,
+# damit sich  Zufallsfolgen weder innerhalb eines Laufs noch über Läufe hinweg überschneiden
+# https://numpy.org/doc/stable/reference/random/parallel.html
+ZWECK = {"init": 0, "daten": 1, "fi": 2, "fehlerliste": 3}   # neue Zwecke nur hinten anfügen, sonst ändern sich die Seeds
+
+def seed_fuer(seed, zweck):
+    return int(np.random.SeedSequence([ZWECK[zweck], seed]).generate_state(1)[0])
+
+
+############
 
 # Experimentdurchführung
 
@@ -556,11 +572,11 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
     # Alles was vom Zufall abhängt wird hier angelegt immer selbe Reihenfolge
 
     ##Globaler Zufallsgenerator PyTorch: Startgewichte, Probedurchlauf von PyTorchFI,..
-    torch.manual_seed(seed)
+    torch.manual_seed(seed_fuer(seed, "init"))
     ##Zufallsgenerator für DataLoader
-    data_gen = torch.Generator().manual_seed(seed)
+    data_gen = torch.Generator().manual_seed(seed_fuer(seed, "daten"))
     ##Zufallsgenerator für Fehlerinjektion
-    fi_gen = torch.Generator().manual_seed(seed+3) #eigener Seed damit nicht dieselbe Zahlenfolge wie data_gen
+    fi_gen = torch.Generator().manual_seed(seed_fuer(seed, "fi")) #eigener Seed damit nicht dieselbe Zahlenfolge wie data_gen
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, generator=data_gen)
     test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall

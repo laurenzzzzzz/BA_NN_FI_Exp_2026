@@ -157,6 +157,31 @@ def fault_name(fault):
 
 
 
+# Liefert Gültige Wertebereiche je Fehlerort 
+def ortsbereiche(fault_klasse, linear_layers):
+    # Erlaubte FC-Schichten einer Fault-Klasse und je Schicht die obere Grenze (exklusiv) jedes Index
+
+    n = len(linear_layers)
+    if fault_klasse is PostActivationFault:
+        schichten = range(0, n - 1)    # nicht die letzte: Hook sitzt am Eingang von fc_layer + 1
+    elif fault_klasse is DataGradFault:
+        schichten = range(1, n)        # ab 1: der Eingang von fc1 sind die Bilder, dafür gibt es keinen Gradienten
+    else:
+        schichten = range(0, n)
+    grenzen = {}
+    for s in schichten:
+        out_f, in_f = linear_layers[s].out_features, linear_layers[s].in_features 
+        # .in_features ist  Anzahl  Eingänge, also wie viele Werte in Schicht hineingehen
+        #.out_features ist  Anzahl  Ausgänge
+        if fault_klasse in (WeightFault, WeightGradFault):
+            grenzen[s] = {"k": out_f, "dim1": in_f}       # Zeile = Ausgang, Spalte = Eingang
+        elif fault_klasse is DataGradFault:
+            grenzen[s] = {"dim1": in_f}                   # Gradient am Eingang der Schicht
+        else:                                             # Bias, Bias-Gradient, Prä- und Post-Aktivierung
+            grenzen[s] = {"neuron": out_f}                # Neuron am Ausgang der Schicht
+    return grenzen
+
+############
 
 # Fehlermodell
 def apply_fault(x, bit, mode):
@@ -563,6 +588,54 @@ def seed_fuer(seed, zweck):
 
 # Experimentdurchführung
 
+
+# Hilfsfunktion für run_training: Vorabprüfung des Fehlers, bevor das Training startet
+def validate_fault(fault, model, train_loader, epochs, batch_size):
+    # 1. Zeitpunkt: Epoche und Iteration im gültigen Bereich
+    if not (1 <= fault.epoch <= epochs and 0 <= fault.iteration < len(train_loader)):
+        raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration} gibt es nicht: "
+                         f"Epochen 1–{epochs}, Iterationen 0–{len(train_loader) - 1} bei Batchgröße {batch_size}")
+
+    # 2. Fehlermodell
+    if fault.mode not in ("flip", "stuck0", "stuck1"):
+        raise ValueError(f"Unbekanntes Fehlermodell: {fault.mode}")
+    # prob gilt nur für Stuck-at; ein Bitflip ist transient und wirkt nur im Startschritt
+    if fault.mode == "flip" and fault.prob != 1.0:
+        raise ValueError("prob gilt nur für Stuck-at, ein Bitflip wirkt nur im Startschritt")
+    # prob = 1 permanent, 0 < prob < 1 intermittierend
+    if not 0 < fault.prob <= 1:
+        raise ValueError("prob muss größer 0 und höchstens 1 sein (1 = permanent)")
+
+    # 3. Bitposition
+    if not 0 <= fault.bit_pos <= 31:
+        raise ValueError(f"bit_pos {fault.bit_pos} gibt es nicht (0–31)")
+
+    # 4. Fehlerort: Schicht und Index gegen das gebaute Modell
+    linear_layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
+    grenzen = ortsbereiche(type(fault), linear_layers)
+    if fault.fc_layer not in grenzen:
+        raise ValueError(f"fc_layer {fault.fc_layer} ist für {type(fault).__name__} nicht möglich, erlaubt: {list(grenzen)}")
+    for name, obergrenze in grenzen[fault.fc_layer].items():
+        wert = getattr(fault, name)
+        if not 0 <= wert < obergrenze:
+            raise ValueError(f"{name} = {wert} gibt es in FC-Schicht {fault.fc_layer} nicht (0–{obergrenze - 1})")
+
+    # 5. Bild im Batch (nur bei PreActivation, PostActivation, DataGrad)
+    if hasattr(fault, "sample_in_batch"):
+        if not 0 <= fault.sample_in_batch < batch_size:
+            raise ValueError(f"sample_in_batch {fault.sample_in_batch} gibt es bei Batchgröße {batch_size} nicht (0–{batch_size - 1})")
+
+        letzter_batch = len(train_loader.dataset) % batch_size or batch_size   # Rest 0 = letzter Batch ist voll, ansonsten ist er kleiner als batch_size
+
+        # sample_in_batch liegt in der Startiteration außerhalb des (kleineren) letzten Batches
+        sample_nicht_im_letzten_batch = fault.iteration == len(train_loader) - 1 and fault.sample_in_batch >= letzter_batch
+        # Nach der Startiteration folgt keine Iteration mehr, in der der Fehler wirken könnte
+        keine_weitere_iteration = fault.mode == "flip" or fault.epoch == epochs
+
+        if sample_nicht_im_letzten_batch and keine_weitere_iteration:
+            raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration}: der letzte Batch hat nur {letzter_batch} Bilder, "
+                             f"die Injektion würde nie stattfinden")
+
 # Hauptfunktion für Trainingslauf und steuern der Fehlerinjektion sowie Logging und Ergebnisdateien
 def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
     #  kompletter Trainingslauf (Golden Run bei fault=None, sonst Fehlerlauf)
@@ -575,54 +648,19 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
     torch.manual_seed(seed_fuer(seed, "init"))
     ##Zufallsgenerator für DataLoader
     data_gen = torch.Generator().manual_seed(seed_fuer(seed, "daten"))
-    ##Zufallsgenerator für Fehlerinjektion
+    ##Zufallsgenerator für Fehlerinjektion genutzt für Wahrscheinlichkeit bei intermittierenden Fehlern (Stuck-at)
     fi_gen = torch.Generator().manual_seed(seed_fuer(seed, "fi")) #eigener Seed damit nicht dieselbe Zahlenfolge wie data_gen
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, generator=data_gen)
     test_loader  = DataLoader(test_set, batch_size=1000, shuffle=False) # brauch kein generator da kein Zufall
 
-    #Gültigkeitsprüfung des gewünschten Fehlers, nur bei Fehlerlauf, nicht bei Golden Run
-    if fault is not None:
-        # 1. Prüfen ob Epoche und Iteration im gültigen Bereich 
-        if not (1 <= fault.epoch <= epochs and 0 <= fault.iteration < len(train_loader)):
-            raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration} gibt es nicht: "
-                            f"Epochen 1–{epochs}, Iterationen 0–{len(train_loader) - 1} bei Batchgröße {batch_size}")
-
-        # Fehlermodell validieren
-        if fault.mode not in ("flip", "stuck0", "stuck1"):
-            raise ValueError(f"Unbekanntes Fehlermodell: {fault.mode}")
-
-        # prob gilt nur für Stuck-at; ein Bitflip ist transient und wirkt nur im Startschritt
-        if fault.mode == "flip" and fault.prob != 1.0:
-            raise ValueError("prob gilt nur für Stuck-at, ein Bitflip wirkt nur im Startschritt")
-
-        # prob = 1 permanent, 0 < prob < 1 intermittierend
-        if not 0 < fault.prob <= 1:
-            raise ValueError("prob muss größer 0 und höchstens 1 sein (1 = permanent)")
-
-
-
-        # Bild im Batch prüfen (nur bei Faults: PreActivation, PostActivation, DataGrad)
-        if hasattr(fault, "sample_in_batch"):
-            if not 0 <= fault.sample_in_batch < batch_size:
-                raise ValueError(f"sample_in_batch {fault.sample_in_batch} gibt es bei Batchgröße {batch_size} nicht (0–{batch_size - 1})")
-            
-            letzter_batch = len(train_set) % batch_size or batch_size   # Rest 0 = letzter Batch ist voll, Ansonsten ist der Batch kleiner als die batch_size
-            
-            # sample_in_batch liegt in der Startiteration des injizierten Fehlers außerhalb des (kleineren) letzten Batches
-            sample_nicht_im_letzten_batch = fault.iteration == len(train_loader) - 1 and fault.sample_in_batch >= letzter_batch
-            # Nach der Startiteration folgt keine Iteration mehr, in der der Fehler wirken könnte
-            keine_weitere_iteration = fault.mode == "flip" or fault.epoch == epochs
-
-            if sample_nicht_im_letzten_batch and keine_weitere_iteration:
-                raise ValueError(f"Fehler in Epoche {fault.epoch}, Iteration {fault.iteration}: der letzte Batch hat nur {letzter_batch} Bilder, "
-                                 f"die Injektion würde nie stattfinden")
-
-
-
 
     # Modell
     model = MODELS[model_name]()
+
+    # Vorabprüfung des Fehlers (nur Fehlerlauf)
+    if fault is not None:
+        validate_fault(fault, model, train_loader, epochs, batch_size)
 
     #FI objekt #https://colab.research.google.com/drive/1BMB4LbsTU_K_YXUFzRyfIynpGu5Yhr1Y#scrollTo=z9ZyhPGkP7b5
     ##The most important information here is the table listed under "Layer Info". This table provides the values that can be used in the next section to specify where an error can be injected into.

@@ -591,7 +591,7 @@ def seed_fuer(seed, zweck, *zusatz):
 # Fest gewählt werden Fehlerort (Fault-Klasse), Fehlermodell (mode, prob), (WSD)-Phase und Bitgruppe;
 # zufällig gezogen werden Schicht (falls nicht vorgegeben), Startschritt in  Phase, Bit in Gruppe und konkrete Element (k, dim1 ,.... je nach Ort)
 
-# Erster und letzter fortlaufender Trainingsschritt einer Phase des Lernratenplans
+# Erster und letzter fortlaufender Trainingsschritt einer Phase des WSD Lernratenplans
 def phase_range(phase, total_steps, lr_schedule):
     if phase == "gesamt":
         return 0, total_steps - 1
@@ -614,8 +614,7 @@ def draw_index(gen, anzahl):
     # gleichverteilte ganze Zahl 0 ... anzahl-1 aus dem übergebenen Generator
     return int(torch.randint(anzahl, (1,), generator=gen))
 
-#Generiert einen Zufälligen Fehler der in run_experiment() injiziert wird
-#Generiert einen Zufälligen Fehler der in run_experiment() injiziert wird
+#Generiert einen Zufälligen Fehler
 def random_fault(fault_class, gen, model, *, mode, prob=1.0, phase, bit_group, bit_random,
                  epochs, batch_size, lr_schedule, fc_layer=None):
     # Zieht einen gültigen Fehler
@@ -624,43 +623,50 @@ def random_fault(fault_class, gen, model, *, mode, prob=1.0, phase, bit_group, b
     linear_layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
     grenzen = ortsbereiche(fault_class, linear_layers)
 
+  
     # Ort (Schicht + Element): gleichverteilt über alle Elemente der erlaubten Schichten,
     # große Schichten werden dadurch entsprechend ihrer Größe häufiger getroffen; bei vorgegebener Schicht nur in dieser
     if fc_layer is not None and fc_layer not in grenzen:
         raise ValueError(f"fc_layer {fc_layer} ist für {fault_class.__name__} nicht möglich, erlaubt: {list(grenzen)}")
-    schichten = [fc_layer] if fc_layer is not None else list(grenzen)
-    groessen = {s: math.prod(grenzen[s].values()) for s in schichten}   # Anzahl Elemente je Schicht, z. B. k * dim1
-    r = draw_index(gen, sum(groessen.values()))                         # ein Element aus allen Elementen
-    for s in schichten:                                                   # Schicht suchen, in die r fällt
-        if r < groessen[s]:
+    schichten = [fc_layer] if fc_layer is not None else list(grenzen) # Erlaubte Schichten der Fault-Klasse, falls fc_layer vorgegeben nur diese
+    groessen = {} # Speichert die Anzahl Elemente (Abhängig vom Fehlerort also Bias, Gewichte,..) je Schicht als Dictionary z.B: k * dim1{0: 235200, 1: 3000, 2: 10} für fc1, fc2, fc3
+    for s in schichten:
+        groessen[s] = math.prod(grenzen[s].values())  # Grenzen der Schicht multiplizieren, z. B. fc1: 300 * 784 = 235200 Gewichte
+    r = draw_index(gen, sum(groessen.values()))       # ein Element aus allen Elementen ziehen
+    for s in schichten:                               # Schicht suchen, in der r liegt
+        if r < groessen[s]: # r kleiner als Schichtgröße dann ist r in dieser Schicht
             fc_layer = s
             break
-        r -= groessen[s]
+        r = r - groessen[s] # Ansonsten r um die Größe der Schicht verringern und nächste Schicht prüfen, r zählt ab nächster Schicht wieder von 0
+    # Position r innerhalb der Schicht in die Indizes zerlegen (wie Zeile/Spalte aus laufender Nummer: r = k * in + dim1)
     ort = {}
-    for name, obergrenze in reversed(list(grenzen[fc_layer].items())):   # r in die Indizes zerlegen, z. B. k und dim1
-        r, ort[name] = divmod(r, obergrenze)
+    for name, obergrenze in reversed(list(grenzen[fc_layer].items())): # rückwärts: erst dim1 (ändert sich beim Durchzählen am schnellsten), dann k  
+        r, ort[name] = divmod(r, obergrenze) # Rest = Index, Quotient = neues r für den nächsten Index; z. B. fc2: 14800 -> dim1 = 100, k = 49
+                                             # ort[name] = Rest, r = Quotient
+
 
     # Startschritt: gleichverteilt innerhalb der Phase, umgerechnet in Epoche und Iteration
     iters_pro_epoche = math.ceil(len(train_set) / batch_size)
-    erster, letzter = phase_range(phase, epochs * iters_pro_epoche, lr_schedule)
-    step = erster + draw_index(gen, letzter - erster + 1)
-    epoch, iteration = step // iters_pro_epoche + 1, step % iters_pro_epoche
+    erster, letzter = phase_range(phase, epochs * iters_pro_epoche, lr_schedule) #Ersten und Letzten Schritt der WSD-Phase 
+    step = erster + draw_index(gen, letzter - erster + 1)                       # Zufälliger Schritt innerhalb der Phase, +1 da letzter Schritt inklusiv
+    epoch, iteration = step // iters_pro_epoche + 1, step % iters_pro_epoche   # Epoche und Iteration innerhalb der Epoche errechnen
 
+ 
     # Bit: gleichverteilt innerhalb der Gruppe oder fester Vertreter der Gruppe
     gruppe = BIT_GROUPS[bit_group]
     gezogenes_bit = gruppe[draw_index(gen, len(gruppe))]
     bit_pos = gezogenes_bit if bit_random else BIT_FIXED[bit_group]
 
     # Bild im Batch: nur Positionen, die es im Batch der Startiteration gibt (letzter Batch ggf. kleiner)
-    if fault_class in (PreActivationFault, PostActivationFault, DataGradFault):
+    if fault_class in (PreActivationFault, PostActivationFault, DataGradFault): # Nur diese haben sample_in_batch, die anderen wirken auf alle Elemente der Schicht
         letzter_batch = len(train_set) % batch_size or batch_size
-        groesse = letzter_batch if iteration == iters_pro_epoche - 1 else batch_size
+        groesse = letzter_batch if iteration == iters_pro_epoche - 1 else batch_size # Wenn Startiteration letzter Batch und dieser nicht voll dann nur in diesem kleinen Batch ziehen, sonst volle Batchgröße
         ort["sample_in_batch"] = draw_index(gen, groesse)
 
     return fault_class(epoch=epoch, iteration=iteration, fc_layer=fc_layer, bit_pos=bit_pos,
                        mode=mode, prob=prob, **ort)
 
-# Zieht Liste von verschiedenen Fehlern die in run_experiment() injiziert
+# Zieht Liste von verschiedenen Fehlern
 def draw_faults(anzahl, kampagnen_seed, model_name, **kwargs):
     # Zieht anzahl verschiedene Fehler (ohne Zurücklegen: kein Fehler doppelt)
     # Eigener Generator für Fehlerliste: einmal je Kampagne angelegt, alle Ziehungen laufen nacheinander über ihn
@@ -669,9 +675,9 @@ def draw_faults(anzahl, kampagnen_seed, model_name, **kwargs):
     faults, namen = [], set()
     while len(faults) < anzahl:
         f = random_fault(gen=gen, model=model, **kwargs)
-        if fault_name(f) not in namen:
-            namen.add(fault_name(f))
-            faults.append(f)
+        if fault_name(f) not in namen: # Fehler noch nicht gezogen?
+            namen.add(fault_name(f)) # Fehler-Namen merken
+            faults.append(f) # Fehler übernehmen
     return faults
 
 ############

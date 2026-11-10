@@ -204,7 +204,7 @@ def inject_weight_fault(model, pfi, fault):
 
     corrupt = pfi.declare_weight_fi(
         layer_num=[fault.fc_layer], k=[fault.k], dim1=[fault.dim1], dim2=[None], dim3=[None],
-        function=lambda weight, idx: apply_fault(weight[idx], fault.bit_pos, fault.mode).item(), # Lamba ist wie def Funktion Eingabe: (weigt, idx) -> Rückgabe: apply_fault(weight[idx], fault.bit_pos, fault.mode).item()
+        function=lambda weight, idx: apply_fault(weight[idx], fault.bit_pos, fault.mode), # Lamba ist wie def Funktion Eingabe: (weigt, idx) -> Rückgabe: apply_fault(weight[idx], fault.bit_pos, fault.mode)
     )
     model.load_state_dict(corrupt.state_dict())
 

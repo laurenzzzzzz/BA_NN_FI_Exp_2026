@@ -20,7 +20,8 @@ import matplotlib
 matplotlib.use("Agg") # Nur Datei generieren, keine GUI
 import matplotlib.pyplot as plt
 
-from dataclasses import dataclass
+import json, hashlib
+from dataclasses import dataclass, asdict
 
 import numpy as np # Für mehrere Seed generierung aus einem Seed
 
@@ -348,6 +349,51 @@ def save_injection_log(path):
         writer.writeheader()
         writer.writerows(INJECTION_LOG)
 
+# Laufinfos und Kampagne als JSON
+# (nutzt phase_range und train_set, die weiter unten definiert sind; erst beim Aufruf benötigt)
+# Hilfsfunktionen für die Ergebnisdateien
+
+# Prüfsumme über den gesamten Modellzustand (Gewichte, Biases und ggf. weitere gespeicherte Werte):
+# gleiche Prüfsumme = Endmodell bitgleich
+def model_hash(model):
+    return hashlib.sha256(b"".join(t.detach().numpy().tobytes() for t in model.state_dict().values())).hexdigest()
+
+# In welcher Phase des Lernratenplans liegt ein fortlaufender Trainingsschritt
+def phase_von_schritt(step, total_steps, lr_schedule):
+    if lr_schedule != "wsd":
+        return "gesamt"
+    for phase in ("warmup", "stable", "decay"):
+        erster, letzter = phase_range(phase, total_steps, lr_schedule)
+        if erster <= step <= letzter:
+            return phase
+
+# Name des Kampagnenordners aus allen Einstellungen der Ziehung, damit verschiedene Kampagnen nicht kollidieren
+def kampagnen_name(kampagnen_seed, kampagne):
+    return (f"kampagne_{kampagne['fault_class'].__name__}_{kampagne['mode']}_p{kampagne['prob']}_{kampagne['phase']}"
+            f"_{kampagne['bit_group']}_bitrand{kampagne['bit_random']}_fcl{kampagne['fc_layer']}_kseed{kampagnen_seed}")
+
+# Kampagne (Einstellungen der Ziehung + Namen aller gezogenen Fehler) als kampagne.json im Kampagnenordner ablegen
+def save_campaign(kampagnen_ordner, kampagnen_seed, anzahl, kampagne, faults):
+    info = {**kampagne, "fault_class": kampagne["fault_class"].__name__,
+            "kampagnen_seed": kampagnen_seed, "anzahl": anzahl,
+            "fehler": [fault_name(f) for f in faults]}
+    with open(kampagnen_ordner / "kampagne.json", "w") as f:
+        json.dump(info, f, indent=2)
+
+# Einstellungen, Fehler und Prüfsumme des Endmodells eines Laufs (Teil einer Kamapgne) als JSON 
+def save_run_info(path, model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, hash_endmodell):
+    info = {"model_name": model_name, "seed": seed, "epochs": epochs, "lr_schedule": lr_schedule,
+            "batch_size": batch_size, "learning_rate": learning_rate, "model_hash": hash_endmodell}
+    if fault is not None:
+        iters_pro_epoche = math.ceil(len(train_set) / batch_size)
+        startschritt = (fault.epoch - 1) * iters_pro_epoche + fault.iteration
+        info["fehlerklasse"] = type(fault).__name__
+        info["fehler"] = asdict(fault)                       # alle Felder des Fehlers, z. B. fc_layer, k, dim1, bit_pos, mode, prob
+        info["startschritt"] = startschritt
+        info["phase"] = phase_von_schritt(startschritt, epochs * iters_pro_epoche, lr_schedule)
+    with open(path, "w") as f:
+        json.dump(info, f, indent=2)
+
 ######
 def save_rows(rows, path):
     # Ergebnisse in csv Datei speichern
@@ -368,7 +414,7 @@ def read_rows(path):
                 accs[int(r["epoch"])] = float(r["test_acc"])
     return losses, epochs, accs
 
-def plot_run(golden_path, fault_path, fault):
+def plot_run(golden_path, fault_path, fault, out):
     # Vergleicht Fehlerlauf mit Golden Run und speichert Diagramm als PNG
     g_loss, g_epochs, g_acc = read_rows(golden_path)
     f_loss, _, f_acc = read_rows(fault_path)
@@ -417,7 +463,7 @@ def plot_run(golden_path, fault_path, fault):
     ax1.set_title(f"{fault_name(fault)} | Acc Golden {acc_g} | Fehler {acc_f}")
 
     #out = Path(fault_path).with_suffix(".png")  # gleicher Name wie die CSV
-    out = Path(fault_path).parent / f"{fault_name(fault)}.png" 
+    #out = Path(fault_path).parent / f"{fault_name(fault)}.png" 
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
     print(f"Gespeichert: {out}")
@@ -807,7 +853,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
         if aborted:
             break
 
-    return rows
+    return rows, model_hash(model)
 
 
 # Hilfsfunktion für run_experiment: Ergebnisordner für Golden Run und Fehlerläufe
@@ -815,19 +861,39 @@ def result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_ra
     # Ein Ordner je Einstellung; darin der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden
     return Path("ergebnisse") / f"{model_name}_seed{seed}_epochs{epochs}_bs{batch_size}_lr-{lr_schedule}{learning_rate}"
 
+# Ordnerstruktur: ergebnisse/<Trainingskonfiguration>/golden/
+#                 ergebnisse/<Trainingskonfiguration>/<Kampagne>/<Fehlerlauf>/
+# Pfade des Golden Runs: einer je Trainingskonfiguration, gilt für alle Kampagnen darunter
+def golden_paths(folder):
+    return {"ordner": folder / "golden",
+            "modelleval": folder / "golden" / "golden_modelleval.csv",
+            "lauf": folder / "golden" / "golden_lauf.json"}
+
+# Pfade aller Dateien eines Fehlerlaufs: eigener Ordner je Lauf innerhalb seiner Kampagne
+def result_paths(folder, kampagne, name):
+    lauf_ordner = folder / kampagne / name
+    return {"ordner": lauf_ordner,
+            "modelleval": lauf_ordner / f"{name}_modelleval.csv",
+            "injektionen": lauf_ordner / f"{name}_injektionen.csv",
+            "lauf": lauf_ordner / f"{name}_lauf.json",
+            "plot": lauf_ordner / f"{name}.png"}
+
+
 # Hauptfunktion für Experiment: Golden Run und Fehlerlauf starten, Ergebnisse speichern, ...
-def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate):
+def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, kampagne):
     # Ein Ordner je Modell, Seed, Epochen, Lernratenplan, Batchgröße und Lernrate, ....
     # Darin liegt der Golden Run und alle Fehlerläufe, die mit ihm verglichen werden.
     folder = result_folder(model_name, seed, epochs, lr_schedule, batch_size, learning_rate)
-    golden_path = folder / "golden_modelleval.csv"
+    golden = golden_paths(folder)
     # Fehlerlauf
     if fault is not None:
-        name = fault_name(fault)
-        fault_path = folder / f"{name}_modelleval.csv"
-        save_rows(run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate), fault_path)
-        save_injection_log(folder / f"{name}_injektionen.csv")
-        plot_run(golden_path, fault_path, fault)
+        pfade = result_paths(folder, kampagne, fault_name(fault))
+        pfade["ordner"].mkdir(parents=True, exist_ok=True)       # Ordner des Laufs anlegen
+        rows, hash_endmodell = run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate)
+        save_rows(rows, pfade["modelleval"])
+        save_injection_log(pfade["injektionen"])
+        save_run_info(pfade["lauf"], model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, hash_endmodell)
+        plot_run(golden["modelleval"], pfade["modelleval"], fault, pfade["plot"])
 
 ############
 
@@ -849,16 +915,16 @@ LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 KAMPAGNEN_SEED = 1      # Seed für die Ziehung der Fehlerliste, unabhängig vom Trainings-Seed
 ANZAHL_FEHLER = 300 # Anzahl Fehlerläufe dieser Kampagne
 
-FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME,
-                     fault_class=PostActivationFault,
-                     mode="stuck1", prob=0.1,     # Fehlermodell: "flip", "stuck0", "stuck1"; prob nur bei Stuck-at (1.0 = permanent)
-                     phase="warmup",              # WSD-Phasen: "warmup", "stable", "decay" ; oder "gesamt"
-                     bit_group="exponent",        # "vorzeichen", "exponent" oder "mantisse"
-                     bit_random=False,            # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
-                     fc_layer=None,               # None = zufällige Schicht, sonst feste FC-Schicht
+KAMPAGNE = dict(fault_class=PostActivationFault,
+                mode="stuck1", prob=0.1,     # Fehlermodell: "flip", "stuck0", "stuck1"; prob nur bei Stuck-at (1.0 = permanent)
+                phase="warmup",              # WSD-Phasen: "warmup", "stable", "decay" ; oder "gesamt"
+                bit_group="exponent",        # "vorzeichen", "exponent" oder "mantisse"
+                bit_random=False,            # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
+                fc_layer=None)               # None = zufällige Schicht, sonst feste FC-Schicht
+
+FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME, **KAMPAGNE,
                      epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
-
-
+KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)   # Ordner, in dem die Läufe dieser Kampagne landen
 
 
 
@@ -916,20 +982,24 @@ FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME,
 
 # Hilfsfunktionen für parallele Ausführung der Fehlerläufe
 def run_script(fault):
-    run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+    run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, KAMPAGNEN_NAME)
 
 ############
 
 
-
 if __name__ == "__main__":
     folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
-    folder.mkdir(parents=True, exist_ok=True)
-    # Golden Run nur, wenn es ihn für diese Einstellungen noch nicht gibt
-    golden_path = folder / "golden_modelleval.csv"
+    # Kampagnenordner anlegen und Kampagne ablegen (die Ordner der einzelnen Läufe legt run_experiment an)
+    (folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
+    save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
 
-    if not golden_path.exists():
-        save_rows(run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE), golden_path)
+    # Golden Run nur, wenn es ihn für diese Trainingskonfiguration noch nicht gibt
+    golden = golden_paths(folder)
+    golden["ordner"].mkdir(parents=True, exist_ok=True)
+    if not golden["modelleval"].exists():
+        rows, hash_endmodell = run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+        save_rows(rows, golden["modelleval"])
+        save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
 
     # Fehlerläufe parallel, jeder in einem eigenen Prozess
     with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:

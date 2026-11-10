@@ -888,12 +888,15 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
     # Fehlerlauf
     if fault is not None:
         pfade = result_paths(folder, kampagne, fault_name(fault))
+        if pfade["lauf"].exists(): # Lauf schon fertig -> bei Neustart überspringen
+            print(f"Übersprungen (schon fertig): {fault_name(fault)}")
+            return
         pfade["ordner"].mkdir(parents=True, exist_ok=True)       # Ordner des Laufs anlegen
         rows, hash_endmodell = run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate)
         save_rows(rows, pfade["modelleval"])
         save_injection_log(pfade["injektionen"])
-        save_run_info(pfade["lauf"], model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, hash_endmodell)
         plot_run(golden["modelleval"], pfade["modelleval"], fault, pfade["plot"])
+        save_run_info(pfade["lauf"], model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, hash_endmodell) # ZULETZT: _lauf.json = Lauf vollständig fertig
 
 ############
 
@@ -993,13 +996,19 @@ if __name__ == "__main__":
     (folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
     save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
 
-    # Golden Run nur, wenn es ihn für diese Trainingskonfiguration noch nicht gibt
+    # Golden Run bei jedem Start neu, damit er immer zum aktuellen Code und zur aktuellen Umgebung passt
     golden = golden_paths(folder)
     golden["ordner"].mkdir(parents=True, exist_ok=True)
-    if not golden["modelleval"].exists():
-        rows, hash_endmodell = run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
-        save_rows(rows, golden["modelleval"])
-        save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
+    rows, hash_endmodell = run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+
+    # Warnung, wenn der neue Golden Run vom bisherigen abweicht (dann passen ältere Kampagnen in diesem Ordner nicht mehr dazu)
+    if golden["lauf"].exists():
+        alter_hash = json.loads(golden["lauf"].read_text())["model_hash"]
+        if alter_hash != hash_endmodell:
+            print("WARNUNG: Golden Run weicht vom bisherigen ab, ältere Kampagnen dieser Trainingskonfiguration neu rechnen")
+
+    save_rows(rows, golden["modelleval"])
+    save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
 
     # Fehlerläufe parallel, jeder in einem eigenen Prozess
     with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:

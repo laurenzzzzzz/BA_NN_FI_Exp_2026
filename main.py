@@ -895,7 +895,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
         rows, hash_endmodell = run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate)
         save_rows(rows, pfade["modelleval"])
         save_injection_log(pfade["injektionen"])
-        plot_run(golden["modelleval"], pfade["modelleval"], fault, pfade["plot"])
+        #plot_run(golden["modelleval"], pfade["modelleval"], fault, pfade["plot"])
         save_run_info(pfade["lauf"], model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, hash_endmodell) # ZULETZT: _lauf.json = Lauf vollständig fertig
 
 ############
@@ -916,18 +916,52 @@ LEARNING_RATE = 1e-2 #Maximale Lernrate bei WSD, sonst konstante Lernrate
 LR_SCHEDULE = "wsd"   # "constant" oder "wsd"
 
 KAMPAGNEN_SEED = 1      # Seed für die Ziehung der Fehlerliste, unabhängig vom Trainings-Seed
-ANZAHL_FEHLER = 300 # Anzahl Fehlerläufe dieser Kampagne
+ANZAHL_FEHLER = 50 # Anzahl Fehlerläufe dieser Kampagne
 
-KAMPAGNE = dict(fault_class=PostActivationFault,
-                mode="stuck1", prob=0.1,     # Fehlermodell: "flip", "stuck0", "stuck1"; prob nur bei Stuck-at (1.0 = permanent)
-                phase="warmup",              # WSD-Phasen: "warmup", "stable", "decay" ; oder "gesamt"
-                bit_group="exponent",        # "vorzeichen", "exponent" oder "mantisse"
-                bit_random=False,            # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
-                fc_layer=None)               # None = zufällige Schicht, sonst feste FC-Schicht
+# KAMPAGNE = dict(fault_class=PostActivationFault,
+#                 mode="stuck1", prob=0.1,     # Fehlermodell: "flip", "stuck0", "stuck1"; prob nur bei Stuck-at (1.0 = permanent)
+#                 phase="warmup",              # WSD-Phasen: "warmup", "stable", "decay" ; oder "gesamt"
+#                 bit_group="exponent",        # "vorzeichen", "exponent" oder "mantisse"
+#                 bit_random=False,            # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
+#                 fc_layer=None)               # None = zufällige Schicht, sonst feste FC-Schicht
 
-FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME, **KAMPAGNE,
-                     epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
-KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)   # Ordner, in dem die Läufe dieser Kampagne landen
+# FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME, **KAMPAGNE,
+#                      epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
+# KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)   # Ordner, in dem die Läufe dieser Kampagne landen
+
+
+
+
+# Versuchsmatrix: jede Kombination aus Fehlerort, Fehlermodell, Phase und Bitgruppe ist eine Kampagne
+FEHLERORTE = [WeightFault, BiasFault, PreActivationFault, PostActivationFault,
+              WeightGradFault, BiasGradFault, DataGradFault]
+FEHLERMODELLE = [("flip", 1.0),                      # transient
+                 ("stuck0", 1.0), ("stuck1", 1.0)]   # permanent
+                 #("stuck0", 0.1), ("stuck1", 0.1)]   # intermittierend (flip mit prob < 1 gibt es nicht)
+PHASEN = ["warmup", "stable", "decay"]               # WSD-Phasen; oder "gesamt"
+BITGRUPPEN = ["vorzeichen", "exponent", "mantisse"]
+
+KAMPAGNEN = []
+for ort in FEHLERORTE:
+    for mode, prob in FEHLERMODELLE:
+        for phase in PHASEN:
+            for bit_group in BITGRUPPEN:
+                KAMPAGNEN.append(dict(fault_class=ort, mode=mode, prob=prob, phase=phase, bit_group=bit_group,
+                                      bit_random=True,   # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
+                                      fc_layer=None))     # None = zufällige Schicht, sonst feste FC-Schicht
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -984,8 +1018,12 @@ KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)   # Ordner, in dem die
 # ]
 
 # Hilfsfunktionen für parallele Ausführung der Fehlerläufe
-def run_script(fault):
-    run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, KAMPAGNEN_NAME)
+# def run_script(fault):
+#     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, KAMPAGNEN_NAME)
+
+def run_script(fault, kampagnen_name):
+    run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, kampagnen_name)
+
 
 ############
 
@@ -993,8 +1031,8 @@ def run_script(fault):
 if __name__ == "__main__":
     folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
     # Kampagnenordner anlegen und Kampagne ablegen (die Ordner der einzelnen Läufe legt run_experiment an)
-    (folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
-    save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
+    #(folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
+    #save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
 
     # Golden Run bei jedem Start neu, damit er immer zum aktuellen Code und zur aktuellen Umgebung passt
     golden = golden_paths(folder)
@@ -1010,6 +1048,16 @@ if __name__ == "__main__":
     save_rows(rows, golden["modelleval"])
     save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
 
-    # Fehlerläufe parallel, jeder in einem eigenen Prozess
+    # # Fehlerläufe parallel, jeder in einem eigenen Prozess
+    # with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:
+    #     list(pool.map(run_script, FAULTS))
+
+        # Kampagnen nacheinander, Läufe einer Kampagne parallel (Pool einmal anlegen, für alle Kampagnen nutzen)
     with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:
-        list(pool.map(run_script, FAULTS))
+        for KAMPAGNE in KAMPAGNEN:
+            FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME, **KAMPAGNE,
+                                 epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
+            KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)
+            (folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
+            save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
+            list(pool.map(run_script, FAULTS, [KAMPAGNEN_NAME] * len(FAULTS)))   # jeder Lauf bekommt den Kampagnennamen mit

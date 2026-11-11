@@ -96,7 +96,7 @@ def evaluate_run(lauf_ordner, golden):
             "erste_abweichung": "" if erste_abw is None else erste_abw,
             "max_abs_dloss": max(endliche) if endliche else 0.0,
             "end_acc": "" if end_acc is None else end_acc, "golden_acc": golden["acc"][letzte],
-            "delta_acc_pp": "" if end_acc is None else round((golden["acc"][letzte] - end_acc) * 100, 6),          # Abstand zum Golden Run (nur beschreibend)
+            "delta_acc_pp": "" if end_acc is None else round((golden["acc"][letzte] - end_acc) * 100, 6),          # Abstand zum Golden Run entscheidet ob toleriert oder degradiert
             "modell_bitgleich": info["model_hash"] == golden["hash"],
             "klasse": ergebnisklasse(f_loss, f_acc, info["model_hash"], golden)}
 

@@ -11,7 +11,7 @@ for seed in SEEDS:
     accs[seed] = rows[-1]["test_acc"] * 100      # End-Test-Accuracy in Prozent (steht in der letzten Zeile)
     print(f"Seed {seed}: {accs[seed]:.2f} %")
 
-std = statistics.stdev(accs.values())
+std = statistics.stdev(accs.values()) #Standardabweichung der End-Test-Accuracy über die Seeds berechnen
 info = {"seeds": SEEDS, "test_acc_prozent": accs,
         "mittel_prozent": statistics.mean(accs.values()),
         "standardabweichung_pp": std}   

@@ -1,5 +1,6 @@
 # Auswertung: Sammeltabelle und Ergebnisklassen je Kampagne
-# Liest nur gespeicherte Dateien, rechnet keinen Lauf neu -> Toleranz ändern und einfach neu auswerten
+# Liest nur gespeicherte Dateien, rechnet keinen Lauf neu 
+# Standardabweichung fehlerfreier Läufe kommt aus golden_streuung.json, daraus die Toleranz
 #
 # Aufruf:
 #   python auswertung.py ergebnisse/<Trainingskonfiguration>              -> alle Kampagnen darunter + uebersicht.csv
@@ -7,10 +8,9 @@
 import csv, json, math, sys
 from pathlib import Path
 
-TOLERANZ_PP = 1.0   # VORLÄUFIG: so viele Prozentpunkte darf die End-Test-Accuracy unter der des Golden Runs liegen (noch festzulegen)
 Z = 1.96            # 95 % Konfidenz für das Wilson-Intervall
 KLASSEN = ("Maskiert", "Toleriert", "Degradiert", "Abbruch")
-
+FAKTOR_TOLERANZ = 2  # Toleranz = so viele Standardabweichungen der End-Test-Accuracy fehlerfreier Läufe über die Seeds
 
 # Dateien lesen
 def read_rows(path):
@@ -35,11 +35,15 @@ def read_injections(path):
     return len(je_iteration), sum(je_iteration.values())
 
 def read_golden(config_ordner):
-    # Golden Run der Trainingskonfiguration: Loss, Test-Accuracy und Prüfsumme des Endmodells
+    # Golden Run der Trainingskonfiguration (Loss, Test-Accuracy, Prüfsumme des Endmodells) -> für Maskiert
     loss, acc = read_rows(config_ordner / "golden" / "golden_modelleval.csv")
     info = json.loads((config_ordner / "golden" / "golden_lauf.json").read_text())
-    return {"loss": loss, "acc": acc, "hash": info["model_hash"]}
-
+    streuung = config_ordner / "golden_streuung.json"
+    if not streuung.exists():
+        sys.exit(f"{streuung} fehlt: erst golden_streuung.py ausführen")
+    s = json.loads(streuung.read_text())
+    toleranz = math.ceil(round(FAKTOR_TOLERANZ * s["standardabweichung_pp"] * 100, 6)) / 100   # auf 0,01 aufgerundet
+    return {"loss": loss, "acc": acc, "hash": info["model_hash"], "toleranz": toleranz}
 
 # Einordnung
 def bitgruppe(bit):
@@ -56,7 +60,7 @@ def ergebnisklasse(f_loss, f_acc, f_hash, golden):
     if f_loss == golden["loss"] and f_acc == golden["acc"] and f_hash == golden["hash"]:  # Loss, Test-Accuracy und Endmodell bitgleich
         return "Maskiert"
     letzte = max(golden["acc"])
-    if round((golden["acc"][letzte] - f_acc[letzte]) * 100, 6) <= TOLERANZ_PP:      # höchstens um die Toleranz schlechter (besser zählt immer als toleriert); round gegen Rundungsrest
+    if round((golden["acc"][letzte] - f_acc[letzte]) * 100, 6) <= golden["toleranz"]:   # höchstens um die Toleranz schlechter als der Golden Run (besser zählt als toleriert); round gegen Rundungsrest
         return "Toleriert"
     return "Degradiert"
 
@@ -67,7 +71,8 @@ def wilson(k, n, z=Z):
     p = k / n
     mitte = (p + z**2 / (2 * n)) / (1 + z**2 / n)
     breite = z * math.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
-    return mitte - breite, mitte + breite
+    #return mitte - breite, mitte + breite
+    return max(0.0, mitte - breite), min(1.0, mitte + breite)   # auf 0 ... 1 begrenzen
 
 
 # Auswertung eines Laufs: eine Zeile der Sammeltabelle
@@ -91,7 +96,7 @@ def evaluate_run(lauf_ordner, golden):
             "erste_abweichung": "" if erste_abw is None else erste_abw,
             "max_abs_dloss": max(endliche) if endliche else 0.0,
             "end_acc": "" if end_acc is None else end_acc, "golden_acc": golden["acc"][letzte],
-            "delta_acc_pp": "" if end_acc is None else round((golden["acc"][letzte] - end_acc) * 100, 6),
+            "delta_acc_pp": "" if end_acc is None else round((golden["acc"][letzte] - end_acc) * 100, 6),          # Abstand zum Golden Run (nur beschreibend)
             "modell_bitgleich": info["model_hash"] == golden["hash"],
             "klasse": ergebnisklasse(f_loss, f_acc, info["model_hash"], golden)}
 
@@ -131,7 +136,7 @@ def evaluate_campaign(kampagnen_ordner, golden):
 
     print(f"{kampagnen_ordner.name}: {n} von {kampagne['anzahl']} Läufen ausgewertet"
           + (f", {len(fehlend)} fehlen noch" if fehlend else ""))
-    return kampagne, zusammenfassung
+    return kampagne, zusammenfassung, zeilen
 
 
 def auswerten(pfad):
@@ -144,8 +149,11 @@ def auswerten(pfad):
     # Pfad ist eine Trainingskonfiguration: alle Kampagnen darunter + Übersicht über alle Kampagnen
     golden = read_golden(pfad)
     uebersicht = []
+    alle_laeufe = []                                                 # alle Läufe aller Kampagnen, eine Zeile je Lauf (für Tableau)
     for kampagnen_ordner in sorted(p for p in pfad.iterdir() if (p / "kampagne.json").exists()):
-        kampagne, zusammenfassung = evaluate_campaign(kampagnen_ordner, golden)
+        kampagne, zusammenfassung, zeilen = evaluate_campaign(kampagnen_ordner, golden)
+        for z in zeilen:
+            alle_laeufe.append({"kampagne": kampagnen_ordner.name, **z})
         einstellungen = {k: v for k, v in kampagne.items() if k not in ("fehler", "anzahl")}   # Einstellungen der Ziehung ohne Fehlerliste
         einstellungen["geplant"] = kampagne["anzahl"]                        # umbenannt, sonst Namenskonflikt mit "anzahl" je Klasse
         for zeile in zusammenfassung:
@@ -155,7 +163,17 @@ def auswerten(pfad):
             w = csv.DictWriter(f, fieldnames=list(uebersicht[0]))
             w.writeheader()
             w.writerows(uebersicht)
-    print(f"Toleranz {TOLERANZ_PP} Prozentpunkte")
+    if alle_laeufe:
+        spalten = []
+        for z in alle_laeufe:
+            spalten += [k for k in z if k not in spalten]           # Vereinigung aller Spalten (k, dim1, neuron, sample_in_batch je nach Ort)
+        with open(pfad / "alle_laeufe.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=spalten, restval="")
+            w.writeheader()
+            w.writerows(alle_laeufe)
+
+
+    print(f"Toleranz {golden['toleranz']} Prozentpunkte ({FAKTOR_TOLERANZ} × Standardabweichung aus golden_streuung.json)")
 
 
 if __name__ == "__main__":

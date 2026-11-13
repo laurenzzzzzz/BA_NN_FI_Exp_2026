@@ -25,6 +25,8 @@ from dataclasses import dataclass, asdict
 
 import numpy as np # Für mehrere Seed generierung aus einem Seed
 
+import subprocess, sys
+
 # Modelle
 class LeNet300100(nn.Module):
     # Aktivierungsfunktionen log_Softmax und Relu
@@ -1044,6 +1046,7 @@ if __name__ == "__main__":
         alter_hash = json.loads(golden["lauf"].read_text())["model_hash"]
         if alter_hash != hash_endmodell:
             print("WARNUNG: Golden Run weicht vom bisherigen ab, ältere Kampagnen dieser Trainingskonfiguration neu rechnen")
+            (folder / "golden_streuung.json").unlink(missing_ok=True)   # Golden Run hat sich geändert -> Streuung passt auch nicht mehr, neu berechnen
 
     save_rows(rows, golden["modelleval"])
     save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
@@ -1051,6 +1054,12 @@ if __name__ == "__main__":
     # # Fehlerläufe parallel, jeder in einem eigenen Prozess
     # with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:
     #     list(pool.map(run_script, FAULTS))
+
+    # Streuung fehlerfreier Läufe über die Seeds (golden_streuung.py) automatisch, wenn für diese Trainingskonfiguration noch nicht vorhanden
+    if not (folder / "golden_streuung.json").exists():
+        print("golden_streuung.json fehlt -> golden_streuung.py wird ausgeführt")
+        subprocess.run([sys.executable, Path(__file__).with_name("golden_streuung.py")], check=True)
+
 
         # Kampagnen nacheinander, Läufe einer Kampagne parallel (Pool einmal anlegen, für alle Kampagnen nutzen)
     with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:

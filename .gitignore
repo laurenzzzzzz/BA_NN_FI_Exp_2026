@@ -35,3 +35,6 @@ htmlcov/
 
 # --- Office-Lockdateien ---
 ~$*
+
+# --- Alte Lauf Ergebnisse ---
+.ergebnisse_old/

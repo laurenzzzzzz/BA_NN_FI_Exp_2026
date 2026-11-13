@@ -100,7 +100,7 @@ def evaluate_run(lauf_ordner, golden):
             "seed": info["seed"], # Trainings-Seed (gleich dem des Golden Runs)
             "injektions_iterationen": injektionen, # in wie vielen Iterationen injiziert wurde
             "davon_wirkungslos": wirkungslos, # davon Iterationen in denen Wert unverändert blieb (Bit stand schon so)
-            "Faktiviert": injektionen > wirkungslos, # mindestens eine Injektion hat den Wert verändert (sonst ruhender Fehler)
+            "FIaktiviert": injektionen > wirkungslos, # mindestens eine Injektion hat den Wert verändert (sonst ruhender Fehler)
             "abgebrochen": abgebrochen, # True = letzter Loss NaN/Inf
             "abbruch_schritt": len(f_loss) - 1 if abgebrochen else "", # Schritt des Abbruchs (letzter Eintrag im Loss), sonst leer
             "erste_abweichung": "" if erste_abw is None else erste_abw, # erster Schritt mit anderem Loss als im Golden Run, leer = nie

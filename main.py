@@ -718,7 +718,9 @@ def random_fault(fault_class, gen, model, *, mode, prob=1.0, phase, bit_group, b
 def draw_faults(anzahl, kampagnen_seed, model_name, **kwargs):
     # Zieht anzahl verschiedene Fehler (ohne Zurücklegen: kein Fehler doppelt)
     # Eigener Generator für Fehlerliste: einmal je Kampagne angelegt, alle Ziehungen laufen nacheinander über ihn
-    gen = torch.Generator().manual_seed(seed_fuer(kampagnen_seed, "fehlerliste"))
+    #gen = torch.Generator().manual_seed(seed_fuer(kampagnen_seed, "fehlerliste"))
+    kampagnen_id = int.from_bytes(kampagnen_name(kampagnen_seed, kwargs).encode(), "big")   # Kampagne als Zahl (aus ihrem Namen), wie fehler_id
+    gen = torch.Generator().manual_seed(seed_fuer(kampagnen_seed, "fehlerliste", kampagnen_id))   # eigene, unabhängige Zufallsfolge je Kampagne
     model = MODELS[model_name]()   # nur zum Auslesen Schichtgrößen
     faults, namen = [], set()
     while len(faults) < anzahl:

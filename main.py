@@ -1047,8 +1047,7 @@ if __name__ == "__main__":
     if golden["lauf"].exists():
         alter_hash = json.loads(golden["lauf"].read_text())["model_hash"]
         if alter_hash != hash_endmodell:
-            print("WARNUNG: Golden Run weicht vom bisherigen ab, ältere Kampagnen dieser Trainingskonfiguration neu rechnen")
-            (folder / "golden_streuung.json").unlink(missing_ok=True)   # Golden Run hat sich geändert -> Streuung passt auch nicht mehr, neu berechnen
+            sys.exit("Golden Run weicht vom bisherigen ab: Ergebnisordner dieser Trainingskonfiguration umbenennen oder löschen, dann neu starten")
 
     save_rows(rows, golden["modelleval"])
     save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)

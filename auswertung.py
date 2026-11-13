@@ -91,17 +91,25 @@ def evaluate_run(lauf_ordner, golden):
     # Betrag der Loss-Abweichung je Iteration, NaN/Inf ausgelassen (sonst wäre das Maximum immer NaN/Inf)
     endliche = [abs(a - b) for a, b in zip(f_loss, golden["loss"]) if math.isfinite(a)]
 
-    return {"name": name, "ort": info["fehlerklasse"], **info["fehler"],
-            "startschritt": info["startschritt"], "startphase": info["phase"],
-            "bitgruppe": bitgruppe(info["fehler"]["bit_pos"]), "seed": info["seed"],
-            "injektions_iterationen": injektionen, "davon_wirkungslos": wirkungslos,
-            "abgebrochen": abgebrochen, "abbruch_schritt": len(f_loss) - 1 if abgebrochen else "",
-            "erste_abweichung": "" if erste_abw is None else erste_abw,
-            "max_abs_dloss": max(endliche) if endliche else 0.0,
-            "end_acc": "" if end_acc is None else end_acc, "golden_acc": golden["acc"][letzte],
+    return {"name": name, # Fehlername = Ordnername des Laufs                    
+            "ort": info["fehlerklasse"], # Fehlerort, z.B. WeightFault, PostActivationFault
+            **info["fehler"], # alle Felder des Fehlers: mode, prob, epoch, iteration, fc_layer, k/dim1/neuron/sample_in_batch, bit_pos
+            "startschritt": info["startschritt"], # fortlaufender Trainingsschritt, ab dem Fehler wirkt
+            "startphase": info["phase"], # WSD-Phase des Startschritts (warmup, stable, decay)
+            "bitgruppe": bitgruppe(info["fehler"]["bit_pos"]),  # Vorzeichen, Exponent oder Mantisse, aus Bitposition
+            "seed": info["seed"], # Trainings-Seed (gleich dem des Golden Runs)
+            "injektions_iterationen": injektionen, # in wie vielen Iterationen injiziert wurde
+            "davon_wirkungslos": wirkungslos, # davon Iterationen in denen Wert unverändert blieb (Bit stand schon so)
+            "Faktiviert": injektionen > wirkungslos, # mindestens eine Injektion hat den Wert verändert (sonst ruhender Fehler)
+            "abgebrochen": abgebrochen, # True = letzter Loss NaN/Inf
+            "abbruch_schritt": len(f_loss) - 1 if abgebrochen else "", # Schritt des Abbruchs (letzter Eintrag im Loss), sonst leer
+            "erste_abweichung": "" if erste_abw is None else erste_abw, # erster Schritt mit anderem Loss als im Golden Run, leer = nie
+            "max_abs_dloss": max(endliche) if endliche else 0.0, # größte Loss-Abweichung zum Golden Run (ohne NaN/Inf)
+            "end_acc": "" if end_acc is None else end_acc, # End-Test-Accuracy des Fehlerlaufs leer bei Abbruch
+            "golden_acc": golden["acc"][letzte], # End-Test-Accuracy des Golden Runs
             "delta_acc_pp": "" if end_acc is None else round((golden["acc"][letzte] - end_acc) * 100, 6),          # Abstand zum Golden Run entscheidet ob toleriert oder degradiert
-            "modell_bitgleich": info["model_hash"] == golden["hash"],
-            "klasse": ergebnisklasse(f_loss, f_acc, info["model_hash"], golden)}
+            "modell_bitgleich": info["model_hash"] == golden["hash"], # Prüfsumme des Endmodells gleich der des Golden Runs
+            "klasse": ergebnisklasse(f_loss, f_acc, info["model_hash"], golden)} # Abbruch, Maskiert, Toleriert oder Degradiert
 
 
 # Auswertung einer Kampagne: sammeltabelle.csv und zusammenfassung.csv im Kampagnenordner

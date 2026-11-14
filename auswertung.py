@@ -3,6 +3,8 @@
 # Standardabweichung fehlerfreier Läufe kommt aus golden_streuung.json, daraus die Toleranz
 #
 # Aufruf:
+#   python auswertung.py                                                  -> wie ergebnisse/, also alle Trainingskonfigurationen
+#   python auswertung.py ergebnisse/                                      -> jede Trainingskonfiguration darunter einzeln
 #   python auswertung.py ergebnisse/<Trainingskonfiguration>              -> alle Kampagnen darunter + uebersicht.csv + alle_laeufe.csv
 #   python auswertung.py ergebnisse/<Trainingskonfiguration>/<Kampagne>   -> nur diese Kampagne
 import csv, json, math, sys
@@ -159,6 +161,13 @@ def auswerten(pfad):
         evaluate_campaign(pfad, golden)  # nur sammeltabelle.csv und zusammenfassung.csv dieser Kampagne
         return # keine uebersicht.csv / alle_laeufe.csv
 
+    if not (pfad / "golden" / "golden_lauf.json").exists(): # kein Golden Run im Ordner -> Pfad ist der Ordner ergebnisse
+        # jede Trainingskonfiguration (Unterordner mit Golden Run) einzeln auswerten, wie beim direkten Aufruf mit ihrem Pfad
+        for config_ordner in sorted(p for p in pfad.iterdir() if (p / "golden" / "golden_lauf.json").exists()):
+            print(f"\n=== {config_ordner.name} ===")
+            auswerten(config_ordner)
+        return
+
     # Pfad ist eine Trainingskonfiguration: alle Kampagnen darunter + Übersicht über alle Kampagnen
     golden = read_golden(pfad) # einmal lesen, gilt für alle Kampagnen
     uebersicht = [] # je Kampagne x Klasse eine Zeile
@@ -196,4 +205,4 @@ def auswerten(pfad):
 
 
 if __name__ == "__main__":
-    auswerten(sys.argv[1])
+    auswerten(sys.argv[1] if len(sys.argv) > 1 else "ergebnisse")   # ohne Argument: ganzer Ordner ergebnisse (relativ zum aktuellen Ordner, wie in main.py)

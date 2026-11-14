@@ -28,7 +28,9 @@ import numpy as np # Für mehrere Seed generierung aus einem Seed
 import subprocess, sys
 
 # Modelle
-class LeNet300100(nn.Module):
+
+#Eine FC-Schicht (nn.Linear) ist die Gewichtsmatrix zwischen zwei Neuronenschichten
+class MLP78430010010(nn.Module):
     # Aktivierungsfunktionen log_Softmax und Relu
     def __init__(self):
         super().__init__()
@@ -56,11 +58,26 @@ class LeNet300100(nn.Module):
         # bei log_softmax Werte <= 0, je näher an 0, desto wahrscheinlicher;
         return output
 
-#Eine FC-Schicht (nn.Linear) ist die Gewichtsmatrix zwischen zwei Neuronenschichten
+class MLP78430010(nn.Module):
+    # MLP mit einer verborgenen Schicht: 784-300-10
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(784, 300)   # 235200 Gewichte
+        self.fc2 = nn.Linear(300, 10)    # Ausgabeschicht, 3000 Gewichte
+
+    def forward(self, x):
+        x = torch.flatten(x, 1)
+        x = self.fc1(x)
+        x = F.relu(x)
+        x = self.fc2(x)
+        output = F.log_softmax(x, dim=1)
+        return output
+
 
 # Modelle über  Namen auswählbar
 MODELS = {
-    "lenet300100": LeNet300100,
+    "mlp784-300-10": MLP78430010,
+    "mlp784-300-100-10": MLP78430010010,
 }
 ############
 
@@ -912,7 +929,9 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
 # =============================================================================
 ANZAHL_PROZESSE = 6 #Anzahl Performence Kerne unter macOS sysctl -n hw.perflevel0.physicalcpu
 
-MODEL_NAME = "lenet300100"
+#MODEL_NAME = "mlp784-300-100-10"
+MODELLE = ["mlp784-300-10", "mlp784-300-100-10"]   # alle Modelle der Versuchsmatrix,
+
 SEED = 5 #Seed für Initialisierung der Gewichte, Zufallsgeneratoren für DataLoader
 ANZAHL_EPOCHS = 5
 BATCH_SIZE = 64
@@ -1025,49 +1044,41 @@ for ort in FEHLERORTE:
 # def run_script(fault):
 #     run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, KAMPAGNEN_NAME)
 
-def run_script(fault, kampagnen_name):
-    run_experiment(MODEL_NAME, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, kampagnen_name)
+def run_script(model_name, fault, kampagnen_name):
+    run_experiment(model_name, SEED, fault, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, kampagnen_name)
 
 
 ############
 
 
 if __name__ == "__main__":
-    folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
-    # Kampagnenordner anlegen und Kampagne ablegen (die Ordner der einzelnen Läufe legt run_experiment an)
-    #(folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
-    #save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
-
-    # Golden Run bei jedem Start neu, damit er immer zum aktuellen Code und zur aktuellen Umgebung passt
-    golden = golden_paths(folder)
-    golden["ordner"].mkdir(parents=True, exist_ok=True)
-    rows, hash_endmodell = run_training(MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
-
-    # Warnung, wenn der neue Golden Run vom bisherigen abweicht (dann passen ältere Kampagnen in diesem Ordner nicht mehr dazu)
-    if golden["lauf"].exists():
-        alter_hash = json.loads(golden["lauf"].read_text())["model_hash"]
-        if alter_hash != hash_endmodell:
-            sys.exit("Golden Run weicht vom bisherigen ab: Ergebnisordner dieser Trainingskonfiguration umbenennen oder löschen, dann neu starten")
-
-    save_rows(rows, golden["modelleval"])
-    save_run_info(golden["lauf"], MODEL_NAME, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
-
-    # # Fehlerläufe parallel, jeder in einem eigenen Prozess
-    # with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:
-    #     list(pool.map(run_script, FAULTS))
-
-    # Streuung fehlerfreier Läufe über die Seeds (golden_streuung.py) automatisch, wenn für diese Trainingskonfiguration noch nicht vorhanden
-    if not (folder / "golden_streuung.json").exists():
-        print("golden_streuung.json fehlt -> golden_streuung.py wird ausgeführt")
-        subprocess.run([sys.executable, Path(__file__).with_name("golden_streuung.py")], check=True)
-
-
-        # Kampagnen nacheinander, Läufe einer Kampagne parallel (Pool einmal anlegen, für alle Kampagnen nutzen)
+    # Ein Pool für alle Modelle und Kampagnen
     with ProcessPoolExecutor(max_workers=ANZAHL_PROZESSE) as pool:
-        for KAMPAGNE in KAMPAGNEN:
-            FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, MODEL_NAME, **KAMPAGNE,
-                                 epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
-            KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)
-            (folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
-            save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
-            list(pool.map(run_script, FAULTS, [KAMPAGNEN_NAME] * len(FAULTS)))   # jeder Lauf bekommt den Kampagnennamen mit
+        for model_name in MODELLE:                       # äußere Schleife: je Modell eine Trainingskonfiguration
+            folder = result_folder(model_name, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+
+            # Golden Run dieses Modells, bei jedem Start neu
+            golden = golden_paths(folder)
+            golden["ordner"].mkdir(parents=True, exist_ok=True)
+            rows, hash_endmodell = run_training(model_name, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+            if golden["lauf"].exists():
+                alter_hash = json.loads(golden["lauf"].read_text())["model_hash"]
+                if alter_hash != hash_endmodell:
+                    sys.exit(f"Golden Run von {model_name} weicht vom bisherigen ab: Ergebnisordner dieser Trainingskonfiguration umbenennen oder löschen, dann neu starten")
+            save_rows(rows, golden["modelleval"])
+            save_run_info(golden["lauf"], model_name, SEED, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE, hash_endmodell)
+
+            # Streuung fehlerfreier Läufe dieses Modells, nur wenn noch nicht vorhanden
+            if not (folder / "golden_streuung.json").exists():
+                print(f"golden_streuung.json fehlt -> golden_streuung.py wird für {model_name} ausgeführt")
+                subprocess.run([sys.executable, Path(__file__).with_name("golden_streuung.py"), model_name], check=True)
+
+            # Kampagnen dieses Modells nacheinander, Läufe einer Kampagne parallel
+            for KAMPAGNE in KAMPAGNEN:
+                FAULTS = draw_faults(ANZAHL_FEHLER, KAMPAGNEN_SEED, model_name, **KAMPAGNE,
+                                     epochs=ANZAHL_EPOCHS, batch_size=BATCH_SIZE, lr_schedule=LR_SCHEDULE)
+                KAMPAGNEN_NAME = kampagnen_name(KAMPAGNEN_SEED, KAMPAGNE)
+                (folder / KAMPAGNEN_NAME).mkdir(parents=True, exist_ok=True)
+                save_campaign(folder / KAMPAGNEN_NAME, KAMPAGNEN_SEED, ANZAHL_FEHLER, KAMPAGNE, FAULTS)
+                n = len(FAULTS)
+                list(pool.map(run_script, [model_name] * n, FAULTS, [KAMPAGNEN_NAME] * n))   # je Lauf: Modell, Fehler, Kampagne

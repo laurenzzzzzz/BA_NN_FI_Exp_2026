@@ -43,7 +43,7 @@ def read_golden(config_ordner):
         sys.exit(f"{streuung} fehlt: erst golden_streuung.py ausführen")
     s = json.loads(streuung.read_text())
     toleranz = math.ceil(round(FAKTOR_TOLERANZ * s["standardabweichung_pp"] * 100, 6)) / 100   # auf 0,01 aufgerundet
-    return {"loss": loss, "acc": acc, "hash": info["model_hash"], "toleranz": toleranz}
+    return {"modell": info["model_name"], "loss": loss, "acc": acc, "hash": info["model_hash"], "toleranz": toleranz}
 
 # Einordnung
 def bitgruppe(bit):
@@ -168,11 +168,11 @@ def auswerten(pfad):
     for kampagnen_ordner in sorted(p for p in pfad.iterdir() if (p / "kampagne.json").exists()):
         kampagne, zusammenfassung, zeilen = evaluate_campaign(kampagnen_ordner, golden)
         for z in zeilen:
-            alle_laeufe.append({"kampagne": kampagnen_ordner.name, **z}) # Kampagnenname vorne dran, dann alle Felder des Laufs
+            alle_laeufe.append({"modell": golden["modell"], "kampagne": kampagnen_ordner.name, **z}) # Kampagnenname vorne dran, dann alle Felder des Laufs
         einstellungen = {k: v for k, v in kampagne.items() if k not in ("fehler", "anzahl")}   # Einstellungen der Ziehung ohne Fehlerliste
         einstellungen["geplant"] = kampagne["anzahl"]                        # umbenannt, sonst Namenskonflikt mit "anzahl" je Klasse
         for zeile in zusammenfassung: # je Klasse eine Zeile: Kampagne + Einstellungen + Anzahl/Anteil/KonvInt
-            uebersicht.append({"kampagne": kampagnen_ordner.name, **einstellungen, **zeile})
+            uebersicht.append({"modell": golden["modell"], "kampagne": kampagnen_ordner.name, **einstellungen, **zeile})
     
     # uebersicht.csv: alle Zeilen haben dieselben Spalten -> Spaltennamen aus der ersten Zeile
     if uebersicht: # nur schreiben, wenn es überhaupt Kampagnen gibt

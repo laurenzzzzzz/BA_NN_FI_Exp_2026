@@ -1,13 +1,15 @@
 # Streuung der End-Test-Accuracy über mehrere Trainings-Seeds (nur Golden Runs) -> Toleranz für auswertung.py
 # Einmal je Trainingskonfiguration ausführen; Ergebnis liegt als golden_streuung.json im Ordner der Trainingskonfiguration
-import json, statistics
-from main import run_training, result_folder, MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE
+import json, statistics, sys
+from main import run_training, result_folder, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE
+
+model_name = sys.argv[1]   # Modell als Argument,
 
 SEEDS = list(range(1, 11))
 
 accs = {}
 for seed in SEEDS:
-    rows, _ = run_training(MODEL_NAME, seed, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+    rows, _ = run_training(model_name, seed, None, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
     accs[seed] = rows[-1]["test_acc"] * 100      # End-Test-Accuracy in Prozent (steht in der letzten Zeile)
     print(f"Seed {seed}: {accs[seed]:.2f} %")
 
@@ -16,7 +18,7 @@ info = {"seeds": SEEDS, "test_acc_prozent": accs,
         "mittel_prozent": statistics.mean(accs.values()),
         "standardabweichung_pp": std}   
 
-folder = result_folder(MODEL_NAME, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
+folder = result_folder(model_name, SEED, ANZAHL_EPOCHS, LR_SCHEDULE, BATCH_SIZE, LEARNING_RATE)
 folder.mkdir(parents=True, exist_ok=True)
 with open(folder / "golden_streuung.json", "w") as f:
     json.dump(info, f, indent=2)

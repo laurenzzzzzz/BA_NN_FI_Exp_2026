@@ -895,7 +895,7 @@ LEARNING_RATE = 1e-2    # maximale Lernrate bei WSD, sonst konstante Lernrate
 LR_SCHEDULE = "wsd"     # "constant" oder "wsd"
 
 KAMPAGNEN_SEED = 1      # Seed für die Ziehung der Fehlerliste, unabhängig vom Trainings-Seed
-ANZAHL_FEHLER = 1       # Anzahl Fehlerläufe je Kampagne
+ANZAHL_FEHLER = 50       # Anzahl Fehlerläufe je Kampagne
 
 # Versuchsmatrix: jede Kombination aus Fehlerort, Fehlermodell, Phase und Bitgruppe ist eine Kampagne
 FEHLERORTE = [WeightFault, BiasFault, PreActivationFault, PostActivationFault,

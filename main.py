@@ -800,7 +800,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
     # https://colab.research.google.com/drive/1BMB4LbsTU_K_YXUFzRyfIynpGu5Yhr1Y#scrollTo=z9ZyhPGkP7b5
     pfi = fault_injection(model,
                           batch_size, # Batch Size
-                          input_shape=[1, 28, 28],   # Eingabeschicht
+                          input_shape=list(train_set[0][0].shape),   # Form eines Trainingsbilds, bei MNIST [1, 28, 28]
                           layer_types=[torch.nn.Linear],
                           use_cuda=False,
                           )

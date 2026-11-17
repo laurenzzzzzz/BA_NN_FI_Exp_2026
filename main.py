@@ -150,6 +150,11 @@ def fortlaufender_schritt(epoch, iteration, iters_per_epoch):
 
 
 # ===== Fehler: eine Dataclass je Fehlerort =====
+# Einheitliche Bedeutung der Indizes über alle Fehlerorte:
+#   k      Ausgangsseite der Schicht: Empfänger-Neuron (FC) bzw. Faltungskernel = erzeugte Feature-Map (Conv)
+#   dim1   Eingangsseite der Schicht: Sender-Neuron (FC) bzw. Ebene des Faltungskernels = eingehende Feature-Map (Conv)
+#   dim2   nur Conv: Zeile (im Faltungskernel bzw. in der Feature-Map)
+#   dim3   nur Conv: Spalte (im Faltungskernel bzw. in der Feature-Map)
 
 # Basisklasse: Fehlermodell und Wahrscheinlichkeit, gilt für alle Fehlerorte
 @dataclass(kw_only=True)
@@ -174,7 +179,7 @@ class BiasFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
     layer: int    # Schicht
-    neuron: int      # welches Neuron (hinter Ausgang der FC-Schicht), dessen Bias verfälscht; Conv-Schicht: Nummer des Faltungskernels, jeder Kernel hat einen Bias (wirkt auf die ganze erzeugte Feature-Map)
+    k: int           # welches Neuron (Ausgang der FC-Schicht), dessen Bias verfälscht; Conv-Schicht: Nummer des Faltungskernels, jeder Kernel hat einen Bias (wirkt auf die ganze erzeugte Feature-Map)
     bit_pos: int     # welches Bit verfälscht
 
 @dataclass
@@ -184,7 +189,7 @@ class PreActivationFault(FaultBase):
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
     layer: int          # Schicht, deren Ausgabe verfälscht wird (Nummer wie bei WeightFault)
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch bei batch_size= 64: (0–63, im letzten Batch einer Epoche nur 0–31)
-    neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht); Conv-Schicht: Nummer der erzeugten Feature-Map
+    k: int                 # welches Neuron (Ausgang der FC-Schicht); Conv-Schicht: Nummer der erzeugten Feature-Map
     bit_pos: int           # welches Bit verfälscht
     dim2: int | None = None   # nur Conv-Schicht: Zeile in der Feature-Map
     dim3: int | None = None   # nur Conv-Schicht: Spalte in der Feature-Map
@@ -195,7 +200,7 @@ class PostActivationFault(FaultBase):
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
     layer: int          # Schicht, nach deren Aktivierung h verfälscht wird (auf Grafik h nach Aktivierung); nicht die letzte, da der Hook am Eingang des folgenden Moduls sitzt
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch
-    neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht), dessen h verfälscht wird; Conv-Schicht: Nummer der erzeugten Feature-Map
+    k: int                 # welches Neuron (Ausgang der FC-Schicht), dessen h verfälscht wird; Conv-Schicht: Nummer der erzeugten Feature-Map
     bit_pos: int           # welches Bit verfälscht
     dim2: int | None = None   # nur Conv-Schicht: Zeile in der Feature-Map
     dim3: int | None = None   # nur Conv-Schicht: Spalte in der Feature-Map
@@ -217,7 +222,7 @@ class BiasGradFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
     layer: int    # Schicht
-    neuron: int      # Neuron hinter Ausgang der FC-Schicht = Index in bias.grad (out_features); Conv-Schicht: Nummer des Faltungskernels (jeder Kernel hat einen Bias)
+    k: int           # Neuron am Ausgang der FC-Schicht = Index in bias.grad (out_features); Conv-Schicht: Nummer des Faltungskernels (jeder Kernel hat einen Bias)
     bit_pos: int     # welches Bit verfälscht
 
 @dataclass
@@ -240,15 +245,15 @@ def fault_name(fault):
     if isinstance(fault, WeightFault):
         return f"weight_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_k{fault.k}_d{fault.dim1}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, BiasFault):
-        return f"bias_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
+        return f"bias_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_k{fault.k}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, PreActivationFault):
-        return f"preact_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_n{fault.neuron}{conv}_b{fault.bit_pos}{zusatz}"
+        return f"preact_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_k{fault.k}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, PostActivationFault):
-        return f"postact_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_n{fault.neuron}{conv}_b{fault.bit_pos}{zusatz}"
+        return f"postact_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_k{fault.k}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, WeightGradFault):
         return f"wgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_k{fault.k}_d{fault.dim1}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, BiasGradFault):
-        return f"bgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
+        return f"bgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_k{fault.k}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, DataGradFault):
         return f"dgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_d{fault.dim1}{conv}_b{fault.bit_pos}{zusatz}"
 
@@ -271,9 +276,9 @@ def ortsbereiche(fault_class, model):
         elif fault_class is DataGradFault:
             namen, form = ("dim1", "dim2", "dim3"), eingang                       # Gradient am Eingang der Schicht; FC: [Eingänge]; Conv: [eingehende Feature-Maps, Zeilen, Spalten]
         elif fault_class in (BiasFault, BiasGradFault):
-            namen, form = ("neuron",), layers[s].bias.shape                       # ein Bias je Neuron (FC) bzw. je Faltungskernel (Conv)
+            namen, form = ("k",), layers[s].bias.shape                            # ein Bias je Neuron (FC) bzw. je Faltungskernel (Conv)
         else:                                                                     # Prä- und Post-Aktivierung
-            namen, form = ("neuron", "dim2", "dim3"), ausgang                     # Wert am Ausgang der Schicht; FC: [Neuronen]; Conv: [Erzeugte Feature-Maps, Zeilen, Spalten]
+            namen, form = ("k", "dim2", "dim3"), ausgang                          # Wert am Ausgang der Schicht; FC: [Neuronen]; Conv: [Erzeugte Feature-Maps, Zeilen, Spalten]
         grenzen[s] = dict(zip(namen, form))   # zip hört bei der kürzeren Folge auf: FC-Schichten erhalten kein dim2/dim3
     return grenzen
 
@@ -318,20 +323,20 @@ def inject_weight_fault(model, pfi, fault):
 def inject_bias_fault(model, fault):
     layers = fi_layers(model)
     b = layers[fault.layer].bias   # Bias-Vektor der Schicht
-    before = b[fault.neuron].item()
+    before = b[fault.k].item()
 
     with torch.no_grad():   # Parameter direkt ändern ohne PyTorch als Rechenschritt mitschreibt
-        b[fault.neuron] = apply_fault(b[fault.neuron], fault.bit_pos, fault.mode)
+        b[fault.k] = apply_fault(b[fault.k], fault.bit_pos, fault.mode)
 
-    print(f"Injektion Bias: Schicht {fault.layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
-          f"{before:.6f} -> {b[fault.neuron].item():.6e}")
-    log_injection("Bias", f"{fault.neuron}", fault, before, b[fault.neuron].item())
+    print(f"Injektion Bias: Schicht {fault.layer}, Neuron {fault.k}, Bit {fault.bit_pos}: "
+          f"{before:.6f} -> {b[fault.k].item():.6e}")
+    log_injection("Bias", f"{fault.k}", fault, before, b[fault.k].item())
 
 # Ort A: Forward- und Backward-Pass mit Fehler in Wert vor Aktivierung, ersetzt normalen Forward/Backward
 def inject_pre_activation_fault(model, pfi, fault, images, labels):
     # Verfälscht wird ein einzelner Wert: die Ausgabe eines Neurons einer Schicht für ein Sample im Batch,
     # zwischen der Berechnung der Schicht (gewichtete Summe + Bias) und der Aktivierungsfunktion
-    idx = ort_index(fault, "sample_in_batch", "neuron", "dim2", "dim3")   # FC: [Sample, Neuron]; Conv: [Sample, Feature-Map, Zeile, Spalte]
+    idx = ort_index(fault, "sample_in_batch", "k", "dim2", "dim3")   # FC: [Sample, Neuron]; Conv: [Sample, Feature-Map, Zeile, Spalte]
 
     def hook(_module, _inputs, output):
         # von PyTorchFI an jede Conv- und FC-Schicht der Kopie gehängt, von PyTorch im Forward-Pass nach jeder dieser Schichten aufgerufen
@@ -349,8 +354,8 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
         pfi.updateLayer()  # Schichtzähler weiter, auch wenn nichts verfälscht wurde
 
     # Modellkopie corrupt mit aktuellem Trainingsstand + Hook an jeder Conv- und FC-Schicht;
-    # batch/layer_num/dim1/dim2/dim3 dienen nur der Grenzprüfung
-    corrupt = pfi.declare_neuron_fi(batch=[fault.sample_in_batch], layer_num=[fault.layer], dim1=[fault.neuron],
+    # Achtung: PyTorchFI nennt den Index des Neurons bzw. der Feature-Map dim1, hier ist das k
+    corrupt = pfi.declare_neuron_fi(batch=[fault.sample_in_batch], layer_num=[fault.layer], dim1=[fault.k],
                                     dim2=[fault.dim2], dim3=[fault.dim3], function=hook)
     output = corrupt(images)            # Forward durch die Kopie; der Hook greift nach jeder Schicht vor der Aktivierungsfunktion
     loss = F.nll_loss(output, labels)   # Loss berechnet mit dem verfälschten Wert
@@ -365,7 +370,7 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
 # Ort B: Forward- und Backward-Pass mit Fehler in der Post-Aktivierung (Hook am Eingang des folgenden Moduls)
 def inject_post_activation_fault(model, fault, images, labels):
     layers = fi_layers(model)
-    idx = ort_index(fault, "sample_in_batch", "neuron", "dim2", "dim3")   # FC: [Sample, Neuron]; Conv: [Sample, Feature-Map, Zeile, Spalte]
+    idx = ort_index(fault, "sample_in_batch", "k", "dim2", "dim3")   # FC: [Sample, Neuron]; Conv: [Sample, Feature-Map, Zeile, Spalte]
 
     def hook(_module, inputs):
         # inputs[0] = h = Aktivierungsfunktion(Ausgabe von layers[fault.layer]), Form [Batch, out_features]; Conv-Schicht: [Batch, Feature-Maps, Zeilen, Spalten]
@@ -399,10 +404,10 @@ def inject_weight_grad_fault(model, fault):
 def inject_bias_grad_fault(model, fault):
     layers = fi_layers(model)
     grad = layers[fault.layer].bias.grad   # Bias-Gradient dL/db, von backward() gerade berechnet
-    before = grad[fault.neuron].item()
-    grad[fault.neuron] = apply_fault(grad[fault.neuron], fault.bit_pos, fault.mode)
-    print(f"Injektion Bias-Gradient: Schicht {fault.layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.neuron].item():.6e}")
-    log_injection("Bias-Gradient", f"{fault.neuron}", fault, before, grad[fault.neuron].item())
+    before = grad[fault.k].item()
+    grad[fault.k] = apply_fault(grad[fault.k], fault.bit_pos, fault.mode)
+    print(f"Injektion Bias-Gradient: Schicht {fault.layer}, Neuron {fault.k}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.k].item():.6e}")
+    log_injection("Bias-Gradient", f"{fault.k}", fault, before, grad[fault.k].item())
 
 # Ort D: Forward- und Backward-Pass mit Fehler im Data-Gradient (Backward-Hook an der Schicht)
 def inject_data_grad_fault(model, fault, images, labels):

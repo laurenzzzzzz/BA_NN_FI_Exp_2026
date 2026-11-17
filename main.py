@@ -65,17 +65,83 @@ class MLP78430010(nn.Module):
         output = F.log_softmax(x, dim=1)
         return output
 
+class CNNLeNet5(nn.Module):
+    # CNN LeNet-5 für MNIST: zwei Conv-Schichten mit Pooling, danach drei FC-Schichten 400-120-84-10
+    # Heute übliche Form: ReLU statt tanh, Max- statt Average-Pooling, log_softmax am Ausgang (wie bei den MLPs)
+    # Pooling ist je Conv-Schicht ein eigenes Modul: an seinem Eingang sitzt der Hook für Post-Aktivierungsfehler
+    def __init__(self):
+        super().__init__()
+        # Conv2d(in_channels, out_channels, kernel_size)
+        # in_channels	Tiefe jedes Kernels, also Anzahl Ebenen
+        # out_channels	Anzahl der Kernel = Anzahl erzeugter Feature Maps
+        # kernel_size	Höhe und Breite jeder Ebene
+        self.conv1 = nn.Conv2d(1, 6, kernel_size=5, padding=2)   # 1 Kanal (Graustufen);  6 Faltungskernel je 5x5 = 150 Gewichte + 6 Bias (Jeder Faltungskernel hat einen Bias)
+        # padding 2: Rand aus Nullen, damit aus dem 28x28-Bild Eingabe 28x28 Feature-Maps Ausgabe entsteht (das Original LeNet 5 rechnet mit 32x32-Bildern)
+        self.pool1 = nn.MaxPool2d(2)                             # Teilt Feature-Maps in 2x2-Felder (behält aus jedem Feld den größten Wert): 28x28 -> 14x14
+                                                                 # conv2 bekommt die 6 Feature-Maps je Bild mit 14x14 Pixel je Bild als Eingang
+        self.conv2 = nn.Conv2d(6, 16, kernel_size=5)             # 6 Feature-Maps 14x14 -> 16 Feature-Maps 10x10; 16 Faltungskernel mit je 6 Ebenen 5x5  (Jede Ebene faltet dabei eine Ebene der Eingangs Feauture-Maps, diese Zwischenergebnisse werden addiert)
+                                                                 # = 16 * 6 * 5 * 5 = 2400 Gewichte + 16 Bias
+        self.pool2 = nn.MaxPool2d(2)                             # 10x10 -> 5x5
+                                                                 # Nachgeschaltetes MLP
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)                    # 16 Feature-Maps je 5x5 = 400 Eingänge; 48000 Gewichte
+        self.fc2 = nn.Linear(120, 84)                            # 10080 Gewichte
+        self.fc3 = nn.Linear(84, 10)                             # Ausgabeschicht, 840 Gewichte
+
+    def forward(self, x):         # Kommentare Bei Annahme Batchsize = 64
+        x = self.conv1(x)         # Eingabe: [64, 1, 28, 28] -> Ausgabe: [64, 6, 28, 28]: 64 Bilder, je Bild 6 Feature-Maps mit 28 Zeilen, 28 Spalten
+        x = F.relu(x)             # Aktivierungsfunktion ReLU auf die 6 Feature-Maps je Bild anwenden
+        x = self.pool1(x)         # -> [64, 6, 14, 14]
+        x = self.conv2(x)         # -> [64, 16, 10, 10]
+        x = F.relu(x)
+        x = self.pool2(x)         # -> [64, 16, 5, 5]
+        x = torch.flatten(x, 1)   # -> [64, 400]: je Bild eine lange Reihe aus 400 Zahlen
+        x = self.fc1(x)
+        x = F.relu(x)
+        x = self.fc2(x)
+        x = F.relu(x)
+        x = self.fc3(x)
+        output = F.log_softmax(x, dim=1)
+        return output
+
 
 # Modelle über Namen auswählbar
 MODELS = {
-    "mlp784-300-10": MLP78430010,
-    "mlp784-300-100-10": MLP78430010010,
+    "mlp-784-300-10": MLP78430010,
+    "mlp-784-300-100-10": MLP78430010010,
+    "cnn-lenet5": CNNLeNet5,
 }
 
-# Gibt FC-Schichten eines Modelles zurück
-def fc_layers(model):
-    # FC-Schichten (nn.Linear) eines Modells, gleiche Reihenfolge wie bei PyTorchFI
-    return [m for m in model.modules() if isinstance(m, nn.Linear)]
+# Schichttypen, in die injiziert werden kann: Conv- und FC-Schichten (beide haben Gewichte und Bias)
+LAYER_TYPES = (nn.Conv2d, nn.Linear)
+
+# Gibt die Conv- und FC-Schichten eines Modells zurück
+def fi_layers(model):
+    # gleiche Reihenfolge und Nummerierung wie bei PyTorchFI; diese Nummer steht im Fehler als layer
+    return [m for m in model.modules() if isinstance(m, LAYER_TYPES)]
+
+# Form von Eingang und Ausgang jeder Schicht ohne Batch, z.B. conv1 in LeNet-5: (1, 28, 28) und (6, 28, 28)
+def layer_shapes(model):
+    # Ermittelt durch einen Probedurchlauf mit einem Nullbild (verbraucht keine Zufallszahlen, ändert das Modell nicht)
+    formen = {}
+    def merken(layer, inputs, output):
+        formen[layer] = (tuple(inputs[0].shape[1:]), tuple(output.shape[1:]))   # [1:] lässt die Batch-Dimension weg
+    handles = [layer.register_forward_hook(merken) for layer in fi_layers(model)]
+    with torch.no_grad():
+        model(torch.zeros(1, *train_set[0][0].shape))   # ein Bild aus Nullen in der Form eines Trainingsbilds
+    for handle in handles:
+        handle.remove()
+    return [formen[layer] for layer in fi_layers(model)]
+
+# Modul, das im Forward-Pass direkt auf eine Schicht und ihre Aktivierungsfunktion folgt (nächste Schicht oder Pooling)
+def next_module(model, layer):
+    # Voraussetzung: die Module sind im Modell in der Reihenfolge des Forward-Pass angelegt
+    module = [m for m in model.modules() if not list(m.children())]   # nur Module ohne Untermodule, also nicht das Modell selbst
+    return module[module.index(layer) + 1]
+
+# Index des getroffenen Elements als Tupel aus den genannten Feldern des Fehlers
+def ort_index(fault, *felder):
+    # dim2 und dim3 sind nur bei Conv-Schichten gesetzt, bei FC-Schichten None und entfallen
+    return tuple(getattr(fault, f) for f in felder if getattr(fault, f) is not None)
 
 # Fortlaufender Trainingsschritt über alle Epochen gezählt
 def fortlaufender_schritt(epoch, iteration, iters_per_epoch):
@@ -95,18 +161,20 @@ class FaultBase:
 class WeightFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int       # PyTorch-Layer-Nummer (0 = fc1, 1 = fc2, 2 = fc3)
-    k: int           # welches Empfänger-Neuron (Ausgang dieser FC-Schicht, Zeile der Gewichtsmatrix)
-    dim1: int        # welches Sender-Neuron aus der Schicht davor (Eingang dieser FC-Schicht, Spalte der Gewichtsmatrix)
+    layer: int       # Schicht-Nummer, zählt Conv- und FC-Schichten (MLP: 0 = fc1, 1 = fc2, 2 = fc3; CNN: 0 = conv1, 1 = conv2, 2 = fc1, 3 = fc2, 4 = fc3)
+    k: int           # welches Empfänger-Neuron (Ausgang dieser FC-Schicht, Zeile der Gewichtsmatrix); Conv-Schicht: Nummer des Faltungskernels (Ausgangskanal)
+    dim1: int        # welches Sender-Neuron aus der Schicht davor (Eingang dieser FC-Schicht, Spalte der Gewichtsmatrix); Conv-Schicht: Ebene des Faltungskernels (Eingangskanal)
     bit_pos: int     # welches Bit verfälscht (31 = Vorzeichen, 30–23 = Exponent, 22–0 = Mantisse)
-    # Gewichtsmatrix hat Form [Neuronen, Eingänge], also [k, dim1]
+    dim2: int | None = None   # nur Conv-Schicht: Zeile auf gewählter Ebene des Faltungskernel
+    dim3: int | None = None   # nur Conv-Schicht: Spalte auf gewählter Ebene des Faltungskernel
+    # Gewichtsmatrix hat Form [Neuronen, Eingänge], also [k, dim1]; Conv-Schicht: [Ausgangskanäle, Eingangskanäle, Zeilen, Spalten], also [k, dim1, dim2, dim3]
 
 @dataclass
 class BiasFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int    # Schicht
-    neuron: int      # welches Neuron (hinter Ausgang der FC-Schicht), dessen Bias verfälscht
+    layer: int    # Schicht
+    neuron: int      # welches Neuron (hinter Ausgang der FC-Schicht), dessen Bias verfälscht; Conv-Schicht: Nummer des Faltungskernels, jeder Kernel hat einen Bias (wirkt auf die ganze erzeugte Feature-Map)
     bit_pos: int     # welches Bit verfälscht
 
 @dataclass
@@ -114,88 +182,99 @@ class PreActivationFault(FaultBase):
     # verfälscht die Ausgabe eines Wertes für eine Sample eines Neurons einer Linear-Schicht VOR Aktivierung (Prä-Aktivierung)
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int          # Schicht, deren Ausgabe verfälscht wird (0 = fc1, 1 = fc2, 2 = fc3)
+    layer: int          # Schicht, deren Ausgabe verfälscht wird (Nummer wie bei WeightFault)
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch bei batch_size= 64: (0–63, im letzten Batch einer Epoche nur 0–31)
-    neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht),
+    neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht); Conv-Schicht: Nummer der erzeugten Feature-Map
     bit_pos: int           # welches Bit verfälscht
+    dim2: int | None = None   # nur Conv-Schicht: Zeile in der Feature-Map
+    dim3: int | None = None   # nur Conv-Schicht: Spalte in der Feature-Map
 
 @dataclass
 class PostActivationFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int          # FC-Schicht, nach deren Aktivierung h verfälscht wird (auf Grafik h nach Aktivierung); nicht die letzte, da der Hook an fc_layer + 1 sitzt
+    layer: int          # Schicht, nach deren Aktivierung h verfälscht wird (auf Grafik h nach Aktivierung); nicht die letzte, da der Hook am Eingang des folgenden Moduls sitzt
     sample_in_batch: int   # Position des Beispiels (Bei MNIST Bild) im aktuellen Batch
-    neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht), dessen h verfälscht wird
+    neuron: int            # welches Neuron (hinter Ausgang der FC-Schicht), dessen h verfälscht wird; Conv-Schicht: Nummer der erzeugten Feature-Map
     bit_pos: int           # welches Bit verfälscht
+    dim2: int | None = None   # nur Conv-Schicht: Zeile in der Feature-Map
+    dim3: int | None = None   # nur Conv-Schicht: Spalte in der Feature-Map
 
 # Gradientenfehler entstehen erst nach der Loss-Berechnung, sichtbar werden sie also erst im Loss der nächsten Iteration
 @dataclass
 class WeightGradFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int    # FC-Schicht
-    k: int           # Empfänger-Neuron (nach Ausgang dieser FC-Schicht) (Zeile der Gewichtsmatrix)
-    dim1: int        # Sender-Neuron (vor Eingang in FC-Schicht) (Spalte der Gewichtsmatrix)
+    layer: int    # Schicht
+    k: int           # Empfänger-Neuron (nach Ausgang dieser FC-Schicht) (Zeile der Gewichtsmatrix); Conv-Schicht: Nummer des Faltungskernels (Ausgangskanal)
+    dim1: int        # Sender-Neuron (vor Eingang in FC-Schicht) (Spalte der Gewichtsmatrix); Conv-Schicht: Ebene des Faltungskernels (Eingangskanal)
     bit_pos: int     # welches Bit verfälscht
+    dim2: int | None = None   # nur Conv-Schicht: Zeile im Faltungskernel
+    dim3: int | None = None   # nur Conv-Schicht: Spalte im Faltungskernel
 
 @dataclass
 class BiasGradFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int    # FC-Schicht
-    neuron: int      # Neuron hinter Ausgang der FC-Schicht = Index in bias.grad (out_features)
+    layer: int    # Schicht
+    neuron: int      # Neuron hinter Ausgang der FC-Schicht = Index in bias.grad (out_features); Conv-Schicht: Nummer des Faltungskernels (jeder Kernel hat einen Bias)
     bit_pos: int     # welches Bit verfälscht
 
 @dataclass
 class DataGradFault(FaultBase):
     epoch: int       # in welcher Epoche ist Startschritt
     iteration: int   # in welcher Iteration (batch_idx) des Startschritts
-    fc_layer: int          # FC-Schicht, in der das h hineingeht dessen Gradient verfälscht wird (also die nächste Schicht, die h als Eingang hat); ab 1, da fc1 die Bilder als Eingang hat
+    layer: int          # Schicht, in die das h hineingeht dessen Gradient verfälscht wird (also die nächste Schicht, die h als Eingang hat); ab 1, da die erste Schicht die Bilder als Eingang hat
     sample_in_batch: int   # Position des Bilds im Batch
-    dim1: int              # Neuron am Eingang von fc_layer, dessen Gradient ∂L/∂h verfälscht wird
+    dim1: int              # Neuron am Eingang der Schicht, dessen Gradient ∂L/∂h verfälscht wird; Conv-Schicht: Nummer der eingehenden Feature-Map (Eingangskanal)
     bit_pos: int           # welches Bit verfälscht
+    dim2: int | None = None   # nur Conv-Schicht: Zeile in der eingehenden Feature-Map
+    dim3: int | None = None   # nur Conv-Schicht: Spalte in der eingehenden Feature-Map
 
 def fault_name(fault):
     # Dateiname für die Ergebnisse
     if fault is None:
         return "golden"
     zusatz = f"_{fault.mode}" if fault.prob == 1.0 else f"_{fault.mode}_{fault.prob}"
+    conv = "" if getattr(fault, "dim2", None) is None else f"_y{fault.dim2}_x{fault.dim3}"   # nur bei Conv-Schichten: Zeile und Spalte
     if isinstance(fault, WeightFault):
-        return f"weight_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}{zusatz}"
+        return f"weight_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_k{fault.k}_d{fault.dim1}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, BiasFault):
-        return f"bias_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
+        return f"bias_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, PreActivationFault):
-        return f"preact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
+        return f"preact_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_n{fault.neuron}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, PostActivationFault):
-        return f"postact_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
+        return f"postact_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_n{fault.neuron}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, WeightGradFault):
-        return f"wgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_k{fault.k}_d{fault.dim1}_b{fault.bit_pos}{zusatz}"
+        return f"wgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_k{fault.k}_d{fault.dim1}{conv}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, BiasGradFault):
-        return f"bgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
+        return f"bgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_n{fault.neuron}_b{fault.bit_pos}{zusatz}"
     if isinstance(fault, DataGradFault):
-        return f"dgrad_e{fault.epoch}_i{fault.iteration}_FCL{fault.fc_layer}_s{fault.sample_in_batch}_d{fault.dim1}_b{fault.bit_pos}{zusatz}"
+        return f"dgrad_e{fault.epoch}_i{fault.iteration}_L{fault.layer}_s{fault.sample_in_batch}_d{fault.dim1}{conv}_b{fault.bit_pos}{zusatz}"
 
-# Liefert Gültige Wertebereiche je Fehlerort 
-def ortsbereiche(fault_class, linear_layers):
-    # Erlaubte FC-Schichten einer Fault-Klasse und je Schicht die obere Grenze (exklusiv) jedes Index
-    n = len(linear_layers)
+# Liefert Gültige Wertebereiche je Fehlerort
+def ortsbereiche(fault_class, model):
+    # Erlaubte Schichten einer Fault-Klasse und je Schicht die obere Grenze (exklusiv) jedes Index
+    layers, formen = fi_layers(model), layer_shapes(model)
+    n = len(layers)
     if fault_class is PostActivationFault:
-        schichten = range(0, n - 1)    # nicht die letzte: Hook sitzt am Eingang von fc_layer + 1
+        schichten = range(0, n - 1)    # nicht die letzte: Hook sitzt am Eingang des folgenden Moduls
     elif fault_class is DataGradFault:
-        schichten = range(1, n)        # ab 1: der Eingang von fc1 sind die Bilder, dafür gibt es keinen Gradienten
+        schichten = range(1, n)        # ab 1: der Eingang der ersten Schicht sind die Bilder, dafür gibt es keinen Gradienten
     else:
         schichten = range(0, n)
     grenzen = {}
     for s in schichten:
-        out_f, in_f = linear_layers[s].out_features, linear_layers[s].in_features
-        # .in_features ist  Anzahl  Eingänge, also wie viele Werte in Schicht hineingehen
-        #.out_features ist  Anzahl  Ausgänge
+        eingang, ausgang = formen[s]   # Form der Daten am Eingang und am Ausgang der Schicht
         if fault_class in (WeightFault, WeightGradFault):
-            grenzen[s] = {"k": out_f, "dim1": in_f}       # Zeile = Ausgang, Spalte = Eingang
+            namen, form = ("k", "dim1", "dim2", "dim3"), layers[s].weight.shape   # FC: [Ausgänge, Eingänge]; Conv: [Faltungskernel, Ebene, Zeilen, Spalten]
         elif fault_class is DataGradFault:
-            grenzen[s] = {"dim1": in_f}                   # Gradient am Eingang der Schicht
-        else:                                             # Bias, Bias-Gradient, Prä- und Post-Aktivierung
-            grenzen[s] = {"neuron": out_f}                # Neuron am Ausgang der Schicht
+            namen, form = ("dim1", "dim2", "dim3"), eingang                       # Gradient am Eingang der Schicht; FC: [Eingänge]; Conv: [eingehende Feature-Maps, Zeilen, Spalten]
+        elif fault_class in (BiasFault, BiasGradFault):
+            namen, form = ("neuron",), layers[s].bias.shape                       # ein Bias je Neuron (FC) bzw. je Faltungskernel (Conv)
+        else:                                                                     # Prä- und Post-Aktivierung
+            namen, form = ("neuron", "dim2", "dim3"), ausgang                     # Wert am Ausgang der Schicht; FC: [Neuronen]; Conv: [Erzeugte Feature-Maps, Zeilen, Spalten]
+        grenzen[s] = dict(zip(namen, form))   # zip hört bei der kürzeren Folge auf: FC-Schichten erhalten kein dim2/dim3
     return grenzen
 
 
@@ -219,58 +298,61 @@ def apply_fault(x, bit, mode):
 
 # Ort E: Gewicht über PyTorchFI verfälschen (PyTorchFI arbeitet auf einer Modellkopie, deren Zustand danach übernommen wird)
 def inject_weight_fault(model, pfi, fault):
-    layers = fc_layers(model)
-    w = layers[fault.fc_layer].weight
-    before = w[fault.k, fault.dim1].item()
+    layers = fi_layers(model)
+    w = layers[fault.layer].weight
+    idx = ort_index(fault, "k", "dim1", "dim2", "dim3")   # FC: [k, dim1]; Conv: [k, dim1, dim2, dim3]
+    before = w[idx].item()
 
     corrupt = pfi.declare_weight_fi(
-        layer_num=[fault.fc_layer], k=[fault.k], dim1=[fault.dim1], dim2=[None], dim3=[None],
+        layer_num=[fault.layer], k=[fault.k], dim1=[fault.dim1], dim2=[fault.dim2], dim3=[fault.dim3],   # dim2/dim3 bei FC-Schichten None
         function=lambda weight, idx: apply_fault(weight[idx], fault.bit_pos, fault.mode), # Lamba ist wie def Funktion Eingabe: (weigt, idx) -> Rückgabe: apply_fault(weight[idx], fault.bit_pos, fault.mode)
     )
     model.load_state_dict(corrupt.state_dict())
 
-    print(f"Injektion: FC-Schicht {fault.fc_layer}, Gewicht [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: "
-          f"{before:.6f} -> {w[fault.k, fault.dim1].item():.6e}")
+    print(f"Injektion: Schicht {fault.layer}, Gewicht {list(idx)}, Bit {fault.bit_pos}: "
+          f"{before:.6f} -> {w[idx].item():.6e}")
 
-    log_injection("Gewicht", f"{fault.k},{fault.dim1}", fault, before, w[fault.k, fault.dim1].item())
+    log_injection("Gewicht", ",".join(map(str, idx)), fault, before, w[idx].item())
 
 # Ort F: Bias direkt im Trainingsmodell verfälschen (reines PyTorch, PyTorchFI kann nur Gewichte)
 def inject_bias_fault(model, fault):
-    layers = fc_layers(model)
-    b = layers[fault.fc_layer].bias   # Bias-Vektor der Schicht
+    layers = fi_layers(model)
+    b = layers[fault.layer].bias   # Bias-Vektor der Schicht
     before = b[fault.neuron].item()
 
     with torch.no_grad():   # Parameter direkt ändern ohne PyTorch als Rechenschritt mitschreibt
         b[fault.neuron] = apply_fault(b[fault.neuron], fault.bit_pos, fault.mode)
 
-    print(f"Injektion Bias: FC-Schicht {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
+    print(f"Injektion Bias: Schicht {fault.layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: "
           f"{before:.6f} -> {b[fault.neuron].item():.6e}")
     log_injection("Bias", f"{fault.neuron}", fault, before, b[fault.neuron].item())
 
 # Ort A: Forward- und Backward-Pass mit Fehler in Wert vor Aktivierung, ersetzt normalen Forward/Backward
 def inject_pre_activation_fault(model, pfi, fault, images, labels):
-    # Verfälscht wird ein einzelner Wert: die Ausgabe eines Neurons einer FC-Schicht für ein Sample im Batch,
+    # Verfälscht wird ein einzelner Wert: die Ausgabe eines Neurons einer Schicht für ein Sample im Batch,
     # zwischen der Berechnung der Schicht (gewichtete Summe + Bias) und der Aktivierungsfunktion
+    idx = ort_index(fault, "sample_in_batch", "neuron", "dim2", "dim3")   # FC: [Sample, Neuron]; Conv: [Sample, Feature-Map, Zeile, Spalte]
+
     def hook(_module, _inputs, output):
-        # von PyTorchFI an jede Linear-Schicht der Kopie gehängt, von PyTorch im Forward-Pass nach jeder Linear-Schicht aufgerufen
-        if pfi.get_current_layer() == fault.fc_layer:     # nur in der gewünschten Schicht
-            before = output[fault.sample_in_batch, fault.neuron]  # Lesen Wert Neuron für Sample im Batch vor Aktivierung
+        # von PyTorchFI an jede Conv- und FC-Schicht der Kopie gehängt, von PyTorch im Forward-Pass nach jeder dieser Schichten aufgerufen
+        if pfi.get_current_layer() == fault.layer:     # nur in der gewünschten Schicht
+            before = output[idx]  # Lesen Wert Neuron für Sample im Batch vor Aktivierung
             after = apply_fault(before, fault.bit_pos, fault.mode)  # Anwenden des Fehlers auf diesen Wert
 
             corrupted = output.detach().clone()  # Kopie der Ausgabe der gesamten Schicht
-            corrupted[fault.sample_in_batch, fault.neuron] = after   # gekippten Wert eintragen
-            print(f"Injektion Prä-Aktivierung: FC-Schicht {fault.fc_layer}, Batch Sample {fault.sample_in_batch}, "
-                  f"Neuron {fault.neuron}, Bit {fault.bit_pos}: {before.item():.6f} -> {after.item():.6e}")
-            log_injection("Prä-Aktivierung", f"{fault.sample_in_batch},{fault.neuron}", fault, before.item(), after.item())
+            corrupted[idx] = after   # gekippten Wert eintragen
+            print(f"Injektion Prä-Aktivierung: Schicht {fault.layer}, [Sample, Neuron] {list(idx)}, "
+                  f"Bit {fault.bit_pos}: {before.item():.6f} -> {after.item():.6e}")
+            log_injection("Prä-Aktivierung", ",".join(map(str, idx)), fault, before.item(), after.item())
             pfi.updateLayer()
             return output - output.detach() + corrupted  # Ausgabe der Schicht im Forward-Pass wird durch die Kopie ersetzt, die den Fehler enthält
         pfi.updateLayer()  # Schichtzähler weiter, auch wenn nichts verfälscht wurde
 
-    # Modellkopie corrupt mit aktuellem Trainingsstand + Hook an jeder Linear-Schicht;
-    # batch/layer_num/dim1 dienen nur der Grenzprüfung
-    corrupt = pfi.declare_neuron_fi(batch=[fault.sample_in_batch], layer_num=[fault.fc_layer], dim1=[fault.neuron],
-                                    dim2=[None], dim3=[None], function=hook)
-    output = corrupt(images)            # Forward durch die Kopie; der Hook greift nach jeder FC-Schicht vor der Aktivierungsfunktion
+    # Modellkopie corrupt mit aktuellem Trainingsstand + Hook an jeder Conv- und FC-Schicht;
+    # batch/layer_num/dim1/dim2/dim3 dienen nur der Grenzprüfung
+    corrupt = pfi.declare_neuron_fi(batch=[fault.sample_in_batch], layer_num=[fault.layer], dim1=[fault.neuron],
+                                    dim2=[fault.dim2], dim3=[fault.dim3], function=hook)
+    output = corrupt(images)            # Forward durch die Kopie; der Hook greift nach jeder Schicht vor der Aktivierungsfunktion
     loss = F.nll_loss(output, labels)   # Loss berechnet mit dem verfälschten Wert
     loss.backward()                     # Backward durch die Kopie
 
@@ -280,22 +362,23 @@ def inject_pre_activation_fault(model, pfi, fault, images, labels):
 
     return loss
 
-# Ort B: Forward- und Backward-Pass mit Fehler in der Post-Aktivierung (Hook am Eingang der folgenden FC-Schicht)
+# Ort B: Forward- und Backward-Pass mit Fehler in der Post-Aktivierung (Hook am Eingang des folgenden Moduls)
 def inject_post_activation_fault(model, fault, images, labels):
-    layers = fc_layers(model)
+    layers = fi_layers(model)
+    idx = ort_index(fault, "sample_in_batch", "neuron", "dim2", "dim3")   # FC: [Sample, Neuron]; Conv: [Sample, Feature-Map, Zeile, Spalte]
 
     def hook(_module, inputs):
-        # inputs[0] = h = Aktivierungsfunktion(Ausgabe von layers[fault.fc_layer]), Form [Batch, out_features]
+        # inputs[0] = h = Aktivierungsfunktion(Ausgabe von layers[fault.layer]), Form [Batch, out_features]; Conv-Schicht: [Batch, Feature-Maps, Zeilen, Spalten]
         h = inputs[0]
         corrupted = h.detach().clone()
-        before = corrupted[fault.sample_in_batch, fault.neuron].item()
-        corrupted[fault.sample_in_batch, fault.neuron] = apply_fault(corrupted[fault.sample_in_batch, fault.neuron], fault.bit_pos, fault.mode)
-        log_injection("Post-Aktivierung", f"{fault.sample_in_batch},{fault.neuron}", fault, before, corrupted[fault.sample_in_batch, fault.neuron].item())
-        print(f"Injektion Post-Aktivierung: FC-Schicht {fault.fc_layer}, Sample {fault.sample_in_batch}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {corrupted[fault.sample_in_batch, fault.neuron].item():.6e}")
+        before = corrupted[idx].item()
+        corrupted[idx] = apply_fault(corrupted[idx], fault.bit_pos, fault.mode)
+        log_injection("Post-Aktivierung", ",".join(map(str, idx)), fault, before, corrupted[idx].item())
+        print(f"Injektion Post-Aktivierung: Schicht {fault.layer}, [Sample, Neuron] {list(idx)}, Bit {fault.bit_pos}: {before:.6e} -> {corrupted[idx].item():.6e}")
         return (h - h.detach() + corrupted,)   # Wert = verfälscht, Gradient fließt unverändert zu h zurück
 
-    # h existiert erst als Eingang der nächsten FC-Schicht, deshalb Hook an fc_layer + 1
-    handle = layers[fault.fc_layer + 1].register_forward_pre_hook(hook)
+    # h existiert erst als Eingang des folgenden Moduls, deshalb sitzt der Hook dort: nächste FC-Schicht, bei Conv-Schichten das Pooling
+    handle = next_module(model, layers[fault.layer]).register_forward_pre_hook(hook)
     output = model(images)
     loss = F.nll_loss(output, labels)
     loss.backward()
@@ -304,35 +387,37 @@ def inject_post_activation_fault(model, fault, images, labels):
 
 # Ort C: Gewichtsgradient nach backward() direkt in weight.grad verfälschen
 def inject_weight_grad_fault(model, fault):
-    layers = fc_layers(model)
-    grad = layers[fault.fc_layer].weight.grad   # Gewichtsgradient dL/dW, von backward() gerade berechnet
-    before = grad[fault.k, fault.dim1].item()
-    grad[fault.k, fault.dim1] = apply_fault(grad[fault.k, fault.dim1], fault.bit_pos, fault.mode)
-    print(f"Injektion Gewichtsgradient: FC-Schicht {fault.fc_layer}, Gradient [{fault.k}, {fault.dim1}], Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.k, fault.dim1].item():.6e}")
-    log_injection("Gewichtsgradient", f"{fault.k},{fault.dim1}", fault, before, grad[fault.k, fault.dim1].item())
+    layers = fi_layers(model)
+    grad = layers[fault.layer].weight.grad   # Gewichtsgradient dL/dW, von backward() gerade berechnet
+    idx = ort_index(fault, "k", "dim1", "dim2", "dim3")   # FC: [k, dim1]; Conv: [k, dim1, dim2, dim3]
+    before = grad[idx].item()
+    grad[idx] = apply_fault(grad[idx], fault.bit_pos, fault.mode)
+    print(f"Injektion Gewichtsgradient: Schicht {fault.layer}, Gradient {list(idx)}, Bit {fault.bit_pos}: {before:.6e} -> {grad[idx].item():.6e}")
+    log_injection("Gewichtsgradient", ",".join(map(str, idx)), fault, before, grad[idx].item())
 
 # Ort G: Bias-Gradient nach backward() direkt in bias.grad verfälschen
 def inject_bias_grad_fault(model, fault):
-    layers = fc_layers(model)
-    grad = layers[fault.fc_layer].bias.grad   # Bias-Gradient dL/db, von backward() gerade berechnet
+    layers = fi_layers(model)
+    grad = layers[fault.layer].bias.grad   # Bias-Gradient dL/db, von backward() gerade berechnet
     before = grad[fault.neuron].item()
     grad[fault.neuron] = apply_fault(grad[fault.neuron], fault.bit_pos, fault.mode)
-    print(f"Injektion Bias-Gradient: FC-Schicht {fault.fc_layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.neuron].item():.6e}")
+    print(f"Injektion Bias-Gradient: Schicht {fault.layer}, Neuron {fault.neuron}, Bit {fault.bit_pos}: {before:.6e} -> {grad[fault.neuron].item():.6e}")
     log_injection("Bias-Gradient", f"{fault.neuron}", fault, before, grad[fault.neuron].item())
 
-# Ort D: Forward- und Backward-Pass mit Fehler im Data-Gradient (Backward-Hook an der FC-Schicht)
+# Ort D: Forward- und Backward-Pass mit Fehler im Data-Gradient (Backward-Hook an der Schicht)
 def inject_data_grad_fault(model, fault, images, labels):
-    layers = fc_layers(model)
+    layers = fi_layers(model)
+    idx = ort_index(fault, "sample_in_batch", "dim1", "dim2", "dim3")   # FC: [Sample, Eingang]; Conv: [Sample, Eingangskanal, Zeile, Spalte]
 
     def hook(_module, grad_input, _grad_output):
-        # grad_input[0] = dL/dh, Gradient der Daten, die in diese FC-Schicht hineingehen, Form [Batch, in_features]
+        # grad_input[0] = dL/dh, Gradient der Daten, die in diese Schicht hineingehen, Form [Batch, in_features]; Conv-Schicht: [Batch, Kanäle, Zeilen, Spalten]
         g = grad_input[0].clone()
-        before = g[fault.sample_in_batch, fault.dim1].item()
-        g[fault.sample_in_batch, fault.dim1] = apply_fault(g[fault.sample_in_batch, fault.dim1], fault.bit_pos, fault.mode)
-        print(f"Injektion Data Gradient: FC-Schicht {fault.fc_layer}, Sample {fault.sample_in_batch}, Eingang {fault.dim1}, Bit {fault.bit_pos}: {before:.6e} -> {g[fault.sample_in_batch, fault.dim1].item():.6e}")
-        log_injection("Data Gradient", f"{fault.sample_in_batch},{fault.dim1}", fault, before, g[fault.sample_in_batch, fault.dim1].item())
+        before = g[idx].item()
+        g[idx] = apply_fault(g[idx], fault.bit_pos, fault.mode)
+        print(f"Injektion Data Gradient: Schicht {fault.layer}, [Sample, Eingang] {list(idx)}, Bit {fault.bit_pos}: {before:.6e} -> {g[idx].item():.6e}")
+        log_injection("Data Gradient", ",".join(map(str, idx)), fault, before, g[idx].item())
         return (g,)   # g, Tupel mit einem Element: Tensor g #ersetzt grad_input, wird so an die vorherige Schicht weitergereicht
-    handle = layers[fault.fc_layer].register_full_backward_hook(hook)
+    handle = layers[fault.layer].register_full_backward_hook(hook)
     output = model(images)
     loss = F.nll_loss(output, labels)
     loss.backward()
@@ -389,7 +474,7 @@ def phase_von_schritt(step, total_steps, lr_schedule):
 # Name des Kampagnenordners aus allen Einstellungen der Ziehung, damit verschiedene Kampagnen nicht kollidieren
 def kampagnen_name(kampagnen_seed, kampagne):
     return (f"kampagne_{kampagne['fault_class'].__name__}_{kampagne['mode']}_p{kampagne['prob']}_{kampagne['phase']}"
-            f"_{kampagne['bit_group']}_bitrand{kampagne['bit_random']}_fcl{kampagne['fc_layer']}_kseed{kampagnen_seed}")
+            f"_{kampagne['bit_group']}_bitrand{kampagne['bit_random']}_layer{kampagne['layer']}_kseed{kampagnen_seed}")
 
 # Kampagne (Einstellungen der Ziehung + Namen aller gezogenen Fehler) als kampagne.json im Kampagnenordner ablegen
 def save_campaign(kampagnen_ordner, kampagnen_seed, anzahl, kampagne, faults):
@@ -407,7 +492,7 @@ def save_run_info(path, model_name, seed, fault, epochs, lr_schedule, batch_size
         iters_per_epoch = math.ceil(len(train_set) / batch_size)
         startschritt = fortlaufender_schritt(fault.epoch, fault.iteration, iters_per_epoch)
         info["fehlerklasse"] = type(fault).__name__
-        info["fehler"] = asdict(fault)                       # alle Felder des Fehlers, z. B. fc_layer, k, dim1, bit_pos, mode, prob
+        info["fehler"] = asdict(fault)                       # alle Felder des Fehlers, z. B. layer, k, dim1, bit_pos, mode, prob
         info["startschritt"] = startschritt
         info["phase"] = phase_von_schritt(startschritt, epochs * iters_per_epoch, lr_schedule)
     with open(path, "w") as f:
@@ -663,28 +748,28 @@ def draw_index(gen, anzahl):
 
 # Zieht einen gültigen zufälligen Fehler
 def random_fault(fault_class, gen, model, *, mode, prob=1.0, phase, bit_group, bit_random,
-                 epochs, batch_size, lr_schedule, fc_layer=None):
+                 epochs, batch_size, lr_schedule, layer=None):
     # Es wird immer in derselben Reihenfolge gleich oft gezogen (Ort, Schritt, Bit, Bild),
-    # damit die Schalter fc_layer und bit_random die übrigen Ziehungen nicht verschieben
-    grenzen = ortsbereiche(fault_class, fc_layers(model))
+    # damit die Schalter layer und bit_random die übrigen Ziehungen nicht verschieben
+    grenzen = ortsbereiche(fault_class, model)
 
     # Ort (Schicht + Element): gleichverteilt über alle Elemente der erlaubten Schichten,
     # große Schichten werden dadurch entsprechend ihrer Größe häufiger getroffen; bei vorgegebener Schicht nur in dieser
-    if fc_layer is not None and fc_layer not in grenzen:
-        raise ValueError(f"fc_layer {fc_layer} ist für {fault_class.__name__} nicht möglich, erlaubt: {list(grenzen)}")
-    schichten = [fc_layer] if fc_layer is not None else list(grenzen)   # erlaubte Schichten der Fault-Klasse, bei vorgegebener Schicht nur diese
+    if layer is not None and layer not in grenzen:
+        raise ValueError(f"layer {layer} ist für {fault_class.__name__} nicht möglich, erlaubt: {list(grenzen)}")
+    schichten = [layer] if layer is not None else list(grenzen)   # erlaubte Schichten der Fault-Klasse, bei vorgegebener Schicht nur diese
     groessen = {} # Speichert Anzahl Elemente (Abhängig vom Fehlerort) je Schicht als Dictionary z.B Gewichte: k * dim1{0: 235200, 1: 3000, 2: 10} für fc1, fc2, fc3
     for s in schichten:
-        groessen[s] = math.prod(grenzen[s].values())  # Grenzen der Schicht multiplizieren, z. B. fc1: 300 * 784 = 235200 Gewichte
+        groessen[s] = math.prod(grenzen[s].values())  # Grenzen der Schicht multiplizieren, z. B. fc1: 300 * 784 = 235200 Gewichte; conv1 in LeNet-5: 6 * 1 * 5 * 5 = 150 Gewichte
     r = draw_index(gen, sum(groessen.values()))       # ein Element aus allen Elementen ziehen
     for s in schichten:                               # Schicht suchen, in der r liegt
         if r < groessen[s]:                           # r kleiner als die Schichtgröße: r liegt in dieser Schicht
-            fc_layer = s
+            layer = s
             break
         r = r - groessen[s]                           # Ansonsten r um die Größe der Schicht verringern und nächste Schicht prüfen, r zählt ab nächster Schicht wieder von 0
     # Position r innerhalb der Schicht in die Indizes zerlegen (wie Zeile/Spalte aus laufender Nummer: r = k * in + dim1)
     ort = {}
-    for name, obergrenze in reversed(list(grenzen[fc_layer].items())):   # rückwärts: erst dim1 (ändert sich beim Durchzählen am schnellsten), dann k
+    for name, obergrenze in reversed(list(grenzen[layer].items())):   # rückwärts: erst der letzte Index (ändert sich beim Durchzählen am schnellsten), zuletzt k; Conv-Schicht: dim3, dim2, dim1, k
         r, ort[name] = divmod(r, obergrenze)   # Rest = Index, Quotient = neues r für den nächsten Index; z. B. fc2: 14800 -> dim1 = 100, k = 49
                                                # ort[name] = Rest, r = Quotient
 
@@ -705,7 +790,7 @@ def random_fault(fault_class, gen, model, *, mode, prob=1.0, phase, bit_group, b
         groesse = letzter_batch if iteration == iters_per_epoch - 1 else batch_size   # Startiteration ist der letzte Batch: nur in diesem ggf. kleineren Batch ziehen
         ort["sample_in_batch"] = draw_index(gen, groesse)
 
-    return fault_class(epoch=epoch, iteration=iteration, fc_layer=fc_layer, bit_pos=bit_pos,
+    return fault_class(epoch=epoch, iteration=iteration, layer=layer, bit_pos=bit_pos,
                        mode=mode, prob=prob, **ort)
 
 # Zieht Liste von verschiedenen Fehlern
@@ -748,13 +833,16 @@ def validate_fault(fault, model, train_loader, epochs, batch_size):
         raise ValueError(f"bit_pos {fault.bit_pos} gibt es nicht (0–31)")
 
     # 4. Fehlerort: Schicht und Index gegen das gebaute Modell
-    grenzen = ortsbereiche(type(fault), fc_layers(model))
-    if fault.fc_layer not in grenzen:
-        raise ValueError(f"fc_layer {fault.fc_layer} ist für {type(fault).__name__} nicht möglich, erlaubt: {list(grenzen)}")
-    for name, obergrenze in grenzen[fault.fc_layer].items():
+    grenzen = ortsbereiche(type(fault), model)
+    if fault.layer not in grenzen:
+        raise ValueError(f"layer {fault.layer} ist für {type(fault).__name__} nicht möglich, erlaubt: {list(grenzen)}")
+    for name, obergrenze in grenzen[fault.layer].items():
         wert = getattr(fault, name)
-        if not 0 <= wert < obergrenze:
-            raise ValueError(f"{name} = {wert} gibt es in FC-Schicht {fault.fc_layer} nicht (0–{obergrenze - 1})")
+        if wert is None or not 0 <= wert < obergrenze:   # None: dim2/dim3 fehlen, obwohl die Schicht eine Conv-Schicht ist
+            raise ValueError(f"{name} = {wert} gibt es in Schicht {fault.layer} nicht (0–{obergrenze - 1})")
+    for name in ("dim2", "dim3"):   # dim2/dim3 angegeben, obwohl die Schicht eine FC-Schicht ist
+        if getattr(fault, name, None) is not None and name not in grenzen[fault.layer]:
+            raise ValueError(f"{name} gibt es in Schicht {fault.layer} nicht (FC-Schicht), nur bei Conv-Schichten angeben")
 
     # 5. Bild im Batch (nur bei PreActivation, PostActivation, DataGrad)
     if hasattr(fault, "sample_in_batch"):
@@ -801,7 +889,7 @@ def run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learn
     pfi = fault_injection(model,
                           batch_size, # Batch Size
                           input_shape=list(train_set[0][0].shape),   # Form eines Trainingsbilds, bei MNIST [1, 28, 28]
-                          layer_types=[torch.nn.Linear],
+                          layer_types=list(LAYER_TYPES),   # Conv- und FC-Schichten, gleiche Nummerierung wie fi_layers()
                           use_cuda=False,
                           )
 
@@ -886,7 +974,7 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
 ANZAHL_PROZESSE = 6     # Anzahl Performance-Kerne (macOS: sysctl -n hw.perflevel0.physicalcpu)
 PLOT = False            # True = je Fehlerlauf ein Diagramm (PNG) gegen den Golden Run speichern
 
-MODELLE = ["mlp784-300-10", "mlp784-300-100-10"]   # alle Modelle der Versuchsmatrix, je Modell eine Trainingskonfiguration
+MODELLE = ["mlp-784-300-10", "mlp-784-300-100-10", "cnn-lenet5"]   # alle Modelle der Versuchsmatrix, je Modell eine Trainingskonfiguration
 
 SEED = 5                # Trainings-Seed: Startgewichte, Reihenfolge der Daten, intermittierende Fehler
 ANZAHL_EPOCHS = 5
@@ -913,7 +1001,7 @@ for ort in FEHLERORTE:
             for bit_group in BITGRUPPEN:
                 KAMPAGNEN.append(dict(fault_class=ort, mode=mode, prob=prob, phase=phase, bit_group=bit_group,
                                       bit_random=True,   # False = fester Vertreter der Gruppe, True = zufälliges Bit der Gruppe
-                                      fc_layer=None))     # None = zufällige Schicht, sonst feste FC-Schicht
+                                      layer=None))     # None = zufällige Schicht, sonst feste Schicht
 
 # Ein Fehlerlauf in einem eigenen Prozess (wird von ProcessPoolExecutor aufgerufen)
 def run_script(model_name, fault, kampagne):

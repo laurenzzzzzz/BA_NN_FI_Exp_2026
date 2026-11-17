@@ -101,7 +101,7 @@ def evaluate_run(lauf_ordner, golden):
 
     return {"name": name,  # Fehlername = Ordnername des Laufs
             "ort": info["fehlerklasse"],  # Fehlerort, z.B. WeightFault, PostActivationFault
-            **info["fehler"],  # alle Felder des Fehlers: mode, prob, epoch, iteration, fc_layer, k/dim1/neuron/sample_in_batch, bit_pos
+            **info["fehler"],  # alle Felder des Fehlers: mode, prob, epoch, iteration, layer, k/dim1/neuron/sample_in_batch, bit_pos
             "startschritt": info["startschritt"],  # fortlaufender Trainingsschritt, ab dem Fehler wirkt
             "startphase": info["phase"],  # WSD-Phase des Startschritts (warmup, stable, decay)
             "bitgruppe": bitgruppe(info["fehler"]["bit_pos"]),  # Vorzeichen, Exponent oder Mantisse, aus Bitposition

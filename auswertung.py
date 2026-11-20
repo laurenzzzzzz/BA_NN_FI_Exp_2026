@@ -101,7 +101,7 @@ def evaluate_run(lauf_ordner, golden):
 
     return {"name": name,  # Fehlername = Ordnername des Laufs
             "ort": info["fehlerklasse"],  # Fehlerort, z.B. WeightFault, PostActivationFault
-            **info["fehler"],  # alle Felder des Fehlers: mode, prob, epoch, iteration, fc_layer, k/dim1/neuron/sample_in_batch, bit_pos
+            **info["fehler"],  # alle Felder des Fehlers: mode, prob, epoch, iteration, layer, k/dim1/dim2/dim3/sample_in_batch, bit_pos
             "startschritt": info["startschritt"],  # fortlaufender Trainingsschritt, ab dem Fehler wirkt
             "startphase": info["phase"],  # WSD-Phase des Startschritts (warmup, stable, decay)
             "bitgruppe": bitgruppe(info["fehler"]["bit_pos"]),  # Vorzeichen, Exponent oder Mantisse, aus Bitposition
@@ -134,7 +134,7 @@ def evaluate_campaign(kampagnen_ordner, golden):
     spalten = []
     for z in zeilen:
         spalten += [k for k in z if k not in spalten]  # neue Spaltennamen anhängen, Reihenfolge bleibt erhalten
-    # Spalten werden gesammelt da je nach Fehler unterschiedliche Felder (z.B. dim1, neuron, sample_in_batch)
+    # Spalten werden gesammelt da je nach Fehler unterschiedliche Felder (z.B. dim1, dim2, sample_in_batch)
     with open(kampagnen_ordner / "sammeltabelle.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=spalten, restval="")  # restval="": fehlt ein Feld in einer Zeile, bleibt die Zelle leer
         w.writeheader()  # Kopfzeile mit Spaltennamen
@@ -199,7 +199,7 @@ def auswerten(pfad):
     if alle_laeufe:
         spalten = []
         for z in alle_laeufe:
-            spalten += [k for k in z if k not in spalten]           # Vereinigung aller Spalten (k, dim1, neuron, sample_in_batch je nach Ort)
+            spalten += [k for k in z if k not in spalten]           # Vereinigung aller Spalten (k, dim1, dim2, dim3, sample_in_batch je nach Ort)
         with open(pfad / "alle_laeufe.csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=spalten, restval="")  # restval fehlende Felder bleiben leer
             w.writeheader()

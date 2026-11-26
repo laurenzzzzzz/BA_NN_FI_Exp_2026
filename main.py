@@ -979,9 +979,9 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
 ANZAHL_PROZESSE = 6     # Anzahl Performance-Kerne (macOS: sysctl -n hw.perflevel0.physicalcpu)
 PLOT = False            # True = je Fehlerlauf ein Diagramm (PNG) gegen den Golden Run speichern
 
-MODELLE = ["mlp-784-300-10", "mlp-784-300-100-10", "cnn-lenet5"]   # alle Modelle der Versuchsmatrix, je Modell eine Trainingskonfiguration
+MODELLE = ["mlp-784-300-10", "mlp-784-300-100-10"]#, "cnn-lenet5"]   # alle Modelle der Versuchsmatrix, je Modell eine Trainingskonfiguration
 
-SEED = 5                # Trainings-Seed: Startgewichte, Reihenfolge der Daten, intermittierende Fehler
+SEED = 10                # Trainings-Seed: Startgewichte, Reihenfolge der Daten, intermittierende Fehler
 ANZAHL_EPOCHS = 5
 BATCH_SIZE = 64
 LEARNING_RATE = 1e-2    # maximale Lernrate bei WSD, sonst konstante Lernrate

@@ -523,58 +523,6 @@ def read_rows(path):
                 accs[int(r["epoch"])] = float(r["test_acc"])
     return losses, epochs, accs
 
-# Vergleicht Fehlerlauf mit Golden Run und speichert Diagramm als PNG
-def plot_run(golden_path, fault_path, fault, out):
-    g_loss, g_epochs, g_acc = read_rows(golden_path)
-    f_loss, _, f_acc = read_rows(fault_path)
-
-    # Fortlaufende x-Achse: Zeilennummer in der CSV (beide Dateien haben dieselbe Reihenfolge)
-    x_golden = range(len(g_loss))
-    x_fehler = range(len(f_loss))
-
-    # Abweichung je Iteration; zip hört beim kürzeren Lauf auf (Fehlerlauf bei Abbruch)
-    delta = [abs(f - g) for f, g in zip(f_loss, g_loss)]
-
-    # Injektionszeitpunkt auf der fortlaufenden Achse
-    iters_per_epoch = g_epochs.count(1)
-    inj_x = fortlaufender_schritt(fault.epoch, fault.iteration, iters_per_epoch)
-
-    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(10, 6))
-
-    # Oben: Loss beider Läufe
-    ax1.plot(x_golden, g_loss, color="#2a78d6", linewidth=1, label="Golden Run")
-    ax1.plot(x_fehler, f_loss, color="#eb6834", linewidth=1, label="Fehlerlauf")
-    ax1.set_ylabel("Loss")
-    ax1.legend()
-
-    ax1.set_yscale("log")
-
-    # Unten: Abweichung vom Golden Run (log-Skala nur, wenn es überhaupt eine Abweichung gibt)
-    if any(d > 0 for d in delta):
-        ax2.plot(range(len(delta)), delta, color="#eb6834", linewidth=1)
-        ax2.set_yscale("log", nonpositive="mask")  # Werte <= 0 (Δ = 0 vor der Injektion) nicht zeichnen
-    else:
-        ax2.text(0.5, 0.5, "keine Abweichung im Loss", transform=ax2.transAxes,
-                 ha="center", va="center", color="gray")
-    ax2.set_ylabel("|Loss Fehler - Loss Golden|")
-    ax2.set_xlabel("Iteration (fortlaufend über alle Epochen)")
-
-    for ax in (ax1, ax2):
-        ax.axvline(inj_x, color="gray", linestyle="--", linewidth=1)
-
-    # Test-Accuracy der letzten Epoche; bei Abbruch gibt es im Fehlerlauf keine
-    last_epoch = max(g_acc)
-    acc_g = f"{g_acc[last_epoch]:.2%}"
-    if last_epoch in f_acc:
-        acc_f = f"{f_acc[last_epoch]:.2%}"
-    else:
-        acc_f = f"Abbruch bei Iteration {len(f_loss) - 1}"  # letzte Zeile ist die mit nan/inf
-    ax1.set_title(f"{fault_name(fault)} | Acc Golden {acc_g} | Fehler {acc_f}")
-
-    fig.savefig(out, dpi=150, bbox_inches="tight")
-    plt.close(fig)  # sonst bleiben in einer Schleife alle Figuren im Speicher
-    print(f"Gespeichert: {out}")
-
 
 # ===== Zeitverhalten: wann ein Fehler injiziert wird =====
 
@@ -969,15 +917,12 @@ def run_experiment(model_name, seed, fault, epochs, lr_schedule, batch_size, lea
         rows, hash_endmodell = run_training(model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate)
         save_rows(rows, pfade["modelleval"])
         save_injection_log(pfade["injektionen"])
-        if PLOT:   # Diagramm Fehlerlauf gegen Golden Run, für den Massenlauf abgeschaltet
-            plot_run(golden["modelleval"], pfade["modelleval"], fault, pfade["plot"])
         save_run_info(pfade["lauf"], model_name, seed, fault, epochs, lr_schedule, batch_size, learning_rate, hash_endmodell)   # zuletzt: _lauf.json = Lauf vollständig fertig
 
 
 # ===== Konfiguration und Versuchsmatrix =====
 
 ANZAHL_PROZESSE = 6     # Anzahl Performance-Kerne (macOS: sysctl -n hw.perflevel0.physicalcpu)
-PLOT = False            # True = je Fehlerlauf ein Diagramm (PNG) gegen den Golden Run speichern
 
 MODELLE = ["mlp-784-300-10", "mlp-784-300-100-10", "cnn-lenet5"]   # alle Modelle der Versuchsmatrix, je Modell eine Trainingskonfiguration
 

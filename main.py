@@ -78,8 +78,8 @@ class CNNLeNet5(nn.Module):
         self.conv1 = nn.Conv2d(1, 6, kernel_size=5, padding=2)   # 1 Kanal (Graustufen);  6 Faltungskernel je 5x5 = 150 Gewichte + 6 Bias (Jeder Faltungskernel hat einen Bias)
         # padding 2: Rand aus Nullen, damit aus dem 28x28-Bild Eingabe 28x28 Feature-Maps Ausgabe entsteht (das Original LeNet 5 rechnet mit 32x32-Bildern)
         self.pool1 = nn.MaxPool2d(2)                             # Teilt Feature-Maps in 2x2-Felder (behält aus jedem Feld den größten Wert): 28x28 -> 14x14
-                                                                 # conv2 bekommt die 6 Feature-Maps je Bild mit 14x14 Pixel je Bild als Eingang
-        self.conv2 = nn.Conv2d(6, 16, kernel_size=5)             # 6 Feature-Maps 14x14 -> 16 Feature-Maps 10x10; 16 Faltungskernel mit je 6 Ebenen 5x5  (Jede Ebene faltet dabei eine Ebene der Eingangs Feauture-Maps, diese Zwischenergebnisse werden addiert)
+                                                                 # conv2 bekommt die 6 Feature-Maps je 14x14 als Eingang
+        self.conv2 = nn.Conv2d(6, 16, kernel_size=5)             # 6 Feature-Maps 14x14 -> 16 Feature-Maps 10x10; 16 Faltungskernel mit je 6 Ebenen 5x5  (Jede Ebene faltet dabei eine der Eingangs Feauture-Maps, diese Zwischenergebnisse werden addiert)
                                                                  # = 16 * 6 * 5 * 5 = 2400 Gewichte + 16 Bias
         self.pool2 = nn.MaxPool2d(2)                             # 10x10 -> 5x5
                                                                  # Nachgeschaltetes MLP
